@@ -20,13 +20,15 @@ class RecoveryMixin:
         self.journal_error = None
         self.stopping = False
 
-    def begin_journal(self):
+    def begin_journal(self, transcript_path=None):
+        # Each explicit start has its own health state and default journal.
+        # Keep earlier events available to transcript inspection by index.
+        self.init_recovery()
         # Separate from PVS's temporary directory: close/reconnect retains evidence.
         base = Path(os.environ.get('PVS_AGENT_RECOVERY_DIR', self.loader.parent / '.recovery'))
         base.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.recovery_dir = Path(tempfile.mkdtemp(prefix='worker-', dir=base))
-        if not self.transcript_path:
-            self.transcript_path = self.recovery_dir / 'events.jsonl'
+        self.transcript_path = transcript_path or self.recovery_dir / 'events.jsonl'
 
     def checkpoint(self, settled=None):
         if self.recovery_dir is None:

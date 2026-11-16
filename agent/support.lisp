@@ -34,13 +34,17 @@
       (format nil "~16,'0x" hash))))
 
 (defun agent-check-sources (manifest)
-  (let ((buffer (agent-fingerprint-buffer)))
-    (dolist (entry manifest)
-      (let ((path (merge-pathnames (car entry) *pvs-path*)))
-        (unless (and (probe-file path)
-                     (string-equal (cdr entry) (agent-source-fingerprint path buffer)))
-          (error "Agent patches do not match ~a. Review/update agent/compatibility.lisp for this PVS build."
-                 path)))))
+  (let* ((buffer (agent-fingerprint-buffer))
+         (mismatches
+           (loop for (name . expected) in manifest
+                 for path = (merge-pathnames name *pvs-path*)
+                 for actual = (handler-case (agent-source-fingerprint path buffer)
+                                (file-error () "missing or unreadable"))
+                 unless (string-equal expected actual)
+                   collect (list name expected actual))))
+    (when mismatches
+      (error "Agent patches do not match the PVS sources in ~a:~{~%  ~{~a (expected ~a, found ~a)~}~}~%Review the changed definitions in agent/compatibility.lisp before qualifying this build."
+             *pvs-path* mismatches)))
   t)
 
 (defun agent-capture-output (thunk)

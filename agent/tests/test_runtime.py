@@ -28,6 +28,7 @@ def test_native_proof_record_and_runtime_isolation(tmp_path):
         "support.lisp",
         "patches/proof-records.lisp",
         "patches/proof-runtime.lisp",
+        "patches/traversal.lisp",
         "tests/proof-runtime-probe.lisp",
     ):
         command.extend(["-L", str(AGENT / source)])
@@ -43,6 +44,7 @@ def test_native_proof_record_and_runtime_isolation(tmp_path):
         "SERIAL-LEGACY-PASS",
         "RECORD-DEFAULT-SAVE-NESTING-PASS",
         "CACHE-NESTING-UNWIND-WORKSPACE-PASS",
+        "MAPOBJECT-NESTING-PASS",
         "CONCURRENT-CACHE-SENTINELS-PASS",
         "RELOAD-PASS",
     ):

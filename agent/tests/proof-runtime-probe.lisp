@@ -100,6 +100,25 @@
   (remhash :agent-sentinel workspace-cache))
 (format t "~%AGENT-TEST CACHE-NESTING-UNWIND-WORKSPACE-PASS~%")
 
+;;; A nested walk of the same object must start with an empty visited set,
+;;; and must not clear the outer walk's table before it reaches the shared tail.
+(let* ((leaf (gensym))
+       (shared (list leaf))
+       (root (list shared shared))
+       (outer-count 0)
+       (inner-count 0))
+  (mapobject (lambda (object)
+               (when (eq object leaf)
+                 (incf outer-count)
+                 (mapobject (lambda (nested)
+                              (when (eq nested leaf) (incf inner-count))
+                              nil)
+                            root))
+               nil)
+             root)
+  (assert (= outer-count inner-count 1)))
+(format t "~%AGENT-TEST MAPOBJECT-NESTING-PASS~%")
+
 ;;; Use queues, not timing assumptions, to overlap two private runtimes.  One
 ;;; thread's native startup/cleanup resets must leave the other's sentinels.
 (let* ((workspace *workspace-session*)

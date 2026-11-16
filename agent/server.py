@@ -327,16 +327,16 @@ class PVSClient(RecoveryMixin):
             self.context = Path(context or os.getcwd()).resolve()
             if not self.context.is_dir():
                 raise PVSError(f"Context is not a directory: {self.context}")
-            if transcript:
-                self.transcript_path = Path(transcript).resolve()
-                self.transcript_path.parent.mkdir(parents=True, exist_ok=True)
+            transcript_path = Path(transcript).resolve() if transcript else None
+            if transcript_path:
+                transcript_path.parent.mkdir(parents=True, exist_ok=True)
             if url:
                 parsed = urlparse(url)
                 if parsed.scheme not in {"ws", "wss"} or parsed.hostname not in {
                     "127.0.0.1", "::1", "localhost"
                 } or parsed.username or parsed.password:
                     raise PVSError("Only explicit local WebSocket URLs are supported.")
-            self.begin_journal()
+            self.begin_journal(transcript_path)
             deadline = time.monotonic() + timeout
 
             def remaining() -> float:

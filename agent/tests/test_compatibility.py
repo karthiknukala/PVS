@@ -14,13 +14,17 @@ def test_loader_rejects_stale_source_and_requires_restart(tmp_path):
     manifest = copied / "compatibility.lisp"
     manifest.write_text('(in-package :pvs)\n'
                         '(defparameter *agent-source-manifest* '
-                        '\'(("src/pvs.lisp" . "DELIBERATE-MISMATCH")))\n')
+                        '\'(("src/pvs.lisp" . "DELIBERATE-MISMATCH") '
+                        '("missing.lisp" . "ANOTHER-MISMATCH")))\n')
     probe = tmp_path / "probe.lisp"
     probe.write_text(f'''(in-package :pvs)
 (let ((caught nil))
   (handler-case (load "{copied / 'load.lisp'}")
     (error (condition)
-      (assert (search "do not match" (princ-to-string condition)))
+      (let ((message (princ-to-string condition)))
+        (assert (search "do not match" message))
+        (assert (search "src/pvs.lisp (expected DELIBERATE-MISMATCH, found " message))
+        (assert (search "missing.lisp (expected ANOTHER-MISMATCH, found missing or unreadable)" message)))
       (setf caught t)))
   (assert caught)
   (assert (eq *agent-loaded* :failed))

@@ -70,12 +70,13 @@ Each input line is one JSON object, for example:
 Use the returned `session_id` in subsequent `command` and `inspect` requests.
 EOF closes the managed process. The same Python client powers both transports.
 
-The initial supported build is this checkout at
-`e185d56e328f69a929100821400875df479a3736` with SBCL; the tested runtime is
-SBCL 2.6.5-85913ede1. `compatibility.lisp` checks the relevant source
-fingerprints before loading replacements. Review changed upstream definitions
-before updating that manifest. Other Lisp implementations/backends are not
-qualified for concurrent use.
+The extension targets this checkout's PVS sources with SBCL.
+`compatibility.lisp` pins the native sources used by the patches. If a merge
+changes those sources, startup lists every mismatch before installing any
+patches. Review the changed definitions against their patches, update the
+manifest for the reviewed build, then run the native isolation tests and the
+registered MCP save and replay test above. Concurrent use is qualified for the
+Shostak backend on SBCL.
 
 `load.lisp` loads patches only before sessions begin. Loading the same extension
 again is harmless. Updating patch code requires restarting the managed process;

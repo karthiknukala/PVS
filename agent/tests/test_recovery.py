@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 from test_sessions import context, ref, start, settle
-from server import PVSClient, Session, ConnectionLost
+from server import PVSClient, Session, ConnectionLost, PVSError
 
 
 def test_restore_loops_debugger_branches_parallel_and_replay(context):
@@ -165,3 +165,31 @@ def test_recover_closed_proof_does_not_change_proved_status():
         assert result['state']['proof_result'] == 'proved'
         assert not s.uncertain
     asyncio.run(scenario())
+
+
+def test_explicit_start_after_startup_failure_uses_fresh_health_and_journal(context):
+    async def scenario():
+        c = PVSClient()
+        loader = c.loader
+        broken_loader = context / 'broken-loader.lisp'
+        broken_loader.write_text('(error "startup failure for recovery test")')
+        try:
+            c.loader = broken_loader
+            with pytest.raises(PVSError, match='startup failure for recovery test'):
+                await c.start(str(context), 'agent_fixture')
+            failed_journal = c.transcript_path
+            assert c.runtime_failure
+            assert 'startup failure for recovery test' in failed_journal.read_text()
+
+            c.loader = loader
+            await c.start(str(context), 'agent_fixture')
+            assert c.runtime_failure is None
+            assert c.transcript_path != failed_journal
+            assert c.transcript_path.parent == c.recovery_dir
+            sid = (await c.proof_open(ref(context, 'left_bound')))['session_id']
+            assert (await c.command(sid, '(grind)'))['proof_result'] == 'proved'
+            assert failed_journal.exists()
+        finally:
+            await c.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), 30))

@@ -1,6 +1,7 @@
 (in-package :pvs)
 
-;; Based on e185d56e328f69a929100821400875df479a3736 with the core performance changes.
+;; Qualified against the native sources in e185d56e328f69a929100821400875df479a3736.
+;; Review changed definitions and run the agent tests before updating these values.
 (defparameter *agent-source-manifest*
   '(("src/prover/wish.lisp" . "E114AF4C2AC7FAAD")
     ("src/prover/rules.lisp" . "C3A8F8E60B27A512")
@@ -9,19 +10,19 @@
     ("src/macros.lisp" . "CDFAE873DAC10BF0")
     ("src/typecheck.lisp" . "208AAC0EE3EF7BAB")
     ("src/tcexprs.lisp" . "18160D2711480336")
-    ("src/gensubst.lisp" . "2EE5CA4A2E9E8795")
-    ("src/parse.lisp" . "D1F37940FFC1D51E")
-    ("src/pvs-parser-runtime-fixes.lisp" . "3C2A045ED9E0BEDB")
+    ("src/gensubst.lisp" . "897F9085CB96D8A1")
+    ("src/parse.lisp" . "2431FE1450C32BF2")
+    ("src/pvs-parser-runtime-fixes.lisp" . "40849CF2193A7F0F")
     ("src/BDD/bdd.lisp" . "AFD8CF7EBC14567B")
-    ("src/pvs.lisp" . "BFFB6D26DFD868C6")
+    ("src/pvs.lisp" . "E5F859D05B768107")
     ("src/pvs-threads.lisp" . "F5F78E5CF05116AB")
-    ("src/prover/eproofcheck.lisp" . "2554D50C29BE6D66")
+    ("src/prover/eproofcheck.lisp" . "88CD047246211479")
     ("src/prover/checker-macros.lisp" . "C2932815FBD6C93F")
     ("src/prover/decision-procedure-interface.lisp" . "260BB3A819A47B6C")
     ("src/prover/beta-reduce.lisp" . "FB8D4010149C1B9E")
     ("src/subst-mod-params.lisp" . "D55BCE3067239A09")
     ("src/utils.lisp" . "DB26932C0569383B")
     ("src/PVSio/pvsio.lisp" . "247123B81CB31F4C")
-    ("src/context.lisp" . "BE085AFC3FB91DDD")
+    ("src/context.lisp" . "14846B90CB3B11CF")
     ("src/interface/pvs-json-methods.lisp" . "A640142BA5CD1B78")
     ("src/classes-decl.lisp" . "0C93C9CA8981B9B7")))
