@@ -1659,7 +1659,7 @@ which is the transitive closure of the immediate assuming instances."
 	  :test #'tc-eq))
 
 (defun find-needs-interpretation (expr thinst theory mappings-alist)
-  (declare (ignore thinst theory))
+  (declare (ignore thinst))
   (let ((needs-interp nil))
     (mapobject #'(lambda (ex)
 		   (or (member ex needs-interp :test #'tc-eq)
@@ -2317,9 +2317,9 @@ the same id for the substitution."
     (tcc-evaluates-to-true* exprs)))
 
 (defun tcc-evaluates-to-true* (exprs)
-  (and exprs
-       (or (and (ground-arithmetic-term? (car exprs))
-		(get-arithmetic-value (car exprs)))
+  (or (null exprs)
+      (and (ground-arithmetic-term? (car exprs))
+	   (get-arithmetic-value (car exprs))
 	   (tcc-evaluates-to-true* (cdr exprs)))))
 
 (defun tcc-origin-place (expr type)

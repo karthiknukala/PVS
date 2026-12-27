@@ -2,7 +2,7 @@
 
 This directory contains the GitHub Actions workflows used to build PVS bundles for Apple Silicon, Apple x86, Linux ARM, and Linux x86.
 
-The top-level release entry point is [.github/workflows/release-builds.yml](./workflows/release-builds.yml). It runs the four platform workflows as reusable builders, waits for them to finish, then performs GitHub Release publication and stale-asset cleanup in one final job. The per-platform workflows still support `workflow_dispatch` for standalone debugging, but they no longer publish directly to GitHub Releases on push.
+The top-level release entry point is [.github/workflows/release-builds.yml](./workflows/release-builds.yml). It publishes Linux x86_64, Linux ARM, and Apple Silicon binaries after all three builds succeed. The [Apple x86 workflow](./workflows/apple-x86-build.yml) remains available as a standalone build through `workflow_dispatch`.
 
 This document focuses on the current packaging, notarization, and release flow, using Apple Silicon as the concrete example. The Apple x86 and Linux workflows mirror the same structure.
 
@@ -48,8 +48,7 @@ version embedded in release tags.
 The current release policy is:
 
 - pushes to the configured dev branch publish or update the rolling prerelease tagged `pvs8.1-dev`
-- pushes to the configured stable branch do not publish a release by themselves
-- pushing a sequential tag such as `pvs8.1.1`, `pvs8.1.2`, or `pvs8.1.3` publishes a stable release when the tagged commit is contained in the configured stable branch
+- pushing a stable version tag such as `pvs8.1.5` builds and publishes a stable release. The tag must point to the exact tip of the configured stable branch before building and before publishing
 - stable releases are explicitly marked as the latest GitHub Release
 - tag names outside the configured `pvs<version>.<positive-integer>` series are rejected by the release policy
 - the `publish-release` job in [.github/workflows/release-builds.yml](./workflows/release-builds.yml) is the only job that mutates GitHub Releases
@@ -81,18 +80,14 @@ date-stamped names. Development assets retain the PVS version and dev channel:
 - `pvs8.1-dev-YYYYMMDD-linux-x86_64.tgz`
 - `pvs8.1-dev-YYYYMMDD-linux-aarch64.tgz`
 - `pvs8.1-dev-YYYYMMDD-macos-arm64.tgz`
-- `pvs8.1-dev-YYYYMMDD-macos-x86_64.tgz`
 - `pvs8.1-dev-YYYYMMDD-macos-arm64.pkg`, when signing and notarization are enabled
-- `pvs8.1-dev-YYYYMMDD-macos-x86_64.pkg`, when signing and notarization are enabled
 
 Stable assets use the exact stable release tag as their prefix:
 
 - `pvs8.1.N-YYYYMMDD-linux-x86_64.tgz`
 - `pvs8.1.N-YYYYMMDD-linux-aarch64.tgz`
 - `pvs8.1.N-YYYYMMDD-macos-arm64.tgz`
-- `pvs8.1.N-YYYYMMDD-macos-x86_64.tgz`
 - `pvs8.1.N-YYYYMMDD-macos-arm64.pkg`, when signing and notarization are enabled
-- `pvs8.1.N-YYYYMMDD-macos-x86_64.pkg`, when signing and notarization are enabled
 
 The current release flow vendors any non-system dylib dependencies discovered
 in the packaged runtime directory so the shipped bundle does not reach back
@@ -111,6 +106,7 @@ bundles contain their own `metadata.json` with the PVS version and target,
 UTC build time, Git and commit details, GitHub Actions provenance when
 available, toolchain versions, and a SHA-256 manifest of the packaged PVS
 native binaries, Lisp cores, dynamic libraries, and ASDF system definitions.
+For a stable tag such as `pvs8.1.5`, `project.version` is `8.1.5`.
 Documentation, examples, headers, and solver input files are not inventoried.
 Release auditing requires valid metadata. macOS installer packaging refreshes
 the manifest after payload signing so its hashes describe the bytes shipped in
@@ -118,7 +114,7 @@ the `.pkg`.
 
 ## Release Tracks
 
-- Stable releases use explicit, permanent tags in the `pvs8.1.N` series, and the tagged commit must be contained in `master`.
+- Stable releases use explicit, permanent tags in the `pvs8.1.N` series, and the tagged commit must be the tip of `master`.
 - Dev builds update the single moving prerelease tag `pvs8.1-dev` and replace its assets in place.
 - Both internal Actions artifacts and published release assets use `<release-tag>-YYYYMMDD-<os>-<arch>` names.
 - Dev asset names begin with `pvs8.1-dev`; stable asset names begin with their exact `pvs8.1.N` tag.
