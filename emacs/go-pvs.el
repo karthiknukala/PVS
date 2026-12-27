@@ -45,6 +45,12 @@
 		      (concat pvs-path "/emacs/ilisp")))
           load-path))
 
+;; Defer the experimental interface and its WebSocket dependency until M-x.
+(autoload 'pim-mode (expand-file-name "emacs/pim/pim-mode" pvs-path)
+  "Toggle the JSON-RPC panel for this PVS session." t)
+(autoload 'pim-reload (expand-file-name "emacs/pim/pim-mode" pvs-path)
+  "Reload PIM and its Lisp methods in the running PVS session." t)
+
 ;;; Maybe check at this point for the correct byte compilation of
 ;;; pvs-load.elc - if not, can complain now and give instructions for
 ;;; re-compilation.

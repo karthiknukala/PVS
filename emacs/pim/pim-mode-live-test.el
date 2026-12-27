@@ -1,0 +1,205 @@
+;;; pim-mode-live-test.el --- Smoke test through the normal launcher -*- lexical-binding: t; -*-
+
+;; Run only through "make test-mode-live" in a fresh PVS process.
+(require 'ert)
+
+(defun pim-mode-test--wait (predicate)
+  (with-timeout (20 (ert-fail (list "PIM timed out"
+                                    (when (get-buffer "*PIM log*")
+                                      (with-current-buffer "*PIM log*" (buffer-string))))))
+    (while (not (funcall predicate)) (accept-process-output nil 0.05))))
+
+(defun pim-mode-test--idle ()
+  (pim-mode-test--wait
+   (lambda () (and pim--methods (zerop (hash-table-count (pim-rpc-pending pim--control)))))))
+
+(defun pim-mode-test--press (label &optional from-point)
+  (unless from-point (goto-char (point-min)))
+  (search-forward label)
+  (backward-char)
+  (pim-info--enter))
+
+(ert-deftest pim-normal-pvs ()
+  (should (autoloadp (symbol-function 'pim-mode)))
+  (should (autoloadp (symbol-function 'pim-reload)))
+  (let* ((process (pvs-process))
+         (file (expand-file-name "pim_example.pvs")))
+    (should-not (file-exists-p file))
+    (with-temp-file file
+      (insert "sample: THEORY\nBEGIN\n"
+              "  double(x: nat): nat = x + x\n"
+              "  alpha: LEMMA FORALL (x: nat): double(x) = x + x\n"
+              "  half(x: real): real = 1 / x\n"
+              "  half(x: int): real = 2 / (x - 2)\n"
+              "  ratio(x: nat): real = 3 / (x - 5)\n"
+              "  premise_a: AXIOM TRUE\n"
+              "END sample\n"
+              "other: THEORY\nBEGIN\n"
+              "  beta: LEMMA FORALL (x: nat): x = x\n"
+              "END other\n"))
+    (find-file file)
+    (goto-char (point-min))
+    (search-forward ": double")
+    (backward-char 4)
+    (let ((source (current-buffer)) (source-mode major-mode)
+          (source-window (selected-window)) (frames (frame-list)))
+      (pim-mode 1)
+      (pim-mode-test--idle)
+      (should (seq-contains-p pim--methods "show-declaration"))
+      (should (eq source (current-buffer)))
+      (should (eq source-mode major-mode))
+      (should (eq process pim--host-process))
+      (should (equal pim--checked (pim--source-version)))
+      (should-not (buffer-modified-p))
+      (should (equal (plist-get (pim-info--at-definition pim-info--context) :declname)
+                     "double"))
+      (should (> (length (cdr (assoc "sample" pim-info--tcc-cache))) 0))
+      (let ((window (pim-info--window)) (rpc pim--control))
+        (should (equal frames (frame-list)))
+        (should (eq source-window (selected-window)))
+        (should (eq (window-frame source-window) (window-frame window)))
+        (should (eq (window-parameter window 'window-side) 'right))
+        (should (window-dedicated-p window))
+        (pim-show-panel)
+        (should (derived-mode-p 'pim-panel-mode))
+        ;; Prove a formula from a different theory without selecting it
+        ;; in Inspect. All formula declarations are visible, including axioms.
+        (pim-mode-test--press "2 Proof")
+        (should (string-match-p "▸ alpha" (buffer-string)))
+        (should (string-match-p "▸ premise_a" (buffer-string)))
+        (should-not (string-match-p "▸ double " (buffer-string)))
+        (pim-mode-test--press "▸ beta")
+        (should (string-match-p "beta: LEMMA" (buffer-string)))
+        (pim-mode-test--press " Prove " t)
+        (pim-mode-test--wait (lambda () (eq (pim-session-status pim-info--session) 'active)))
+        (should (pim-session-id pim-info--session))
+        (should (string-suffix-p "#other#beta" (pim-session-reference pim-info--session)))
+        (goto-char (point-min))
+        (search-forward "FORALL")
+        (should (get-text-property (1- (point)) 'face))
+        ;; In-place refresh must re-evaluate the method definitions, preserve
+        ;; the current panel and still accept a command in the same proof.
+        (let ((session pim-info--session)
+              (channel (pim-session-rpc pim-info--session))
+              (id (pim-session-id pim-info--session))
+              (socket (pim-rpc-socket rpc))
+              (old-discovery (pim-rpc-serial rpc)))
+          (should (= 1 (pvs-send-and-wait
+                        (concat "(progn (defparameter pvs-jsonrpc::*pim-test-entry* "
+                                "(assoc 'pvs-jsonrpc::show-declaration "
+                                "pvs-jsonrpc::*pvs-request-methods*)) "
+                                "(if pvs-jsonrpc::*pim-test-entry* 1 0))"))))
+          (let (loaded)
+            (let ((after-load-functions
+                   (cons (lambda (path) (push (file-name-nondirectory path) loaded))
+                         after-load-functions)))
+              (call-interactively #'pim-reload))
+            (dolist (module '("pim-render.el" "pim-rpc.el" "pim-proof.el" "pim-server.el"
+                              "pvs-interaction-mode.el" "pim-panel.el" "pim-mode.el"))
+              (should (member module loaded))))
+          (pim-mode-test--idle)
+          (should (= 1 (pvs-send-and-wait
+                        (concat "(let ((entry (assoc 'pvs-jsonrpc::show-declaration "
+                                "pvs-jsonrpc::*pvs-request-methods*))) "
+                                "(if (and entry (not (eq entry pvs-jsonrpc::*pim-test-entry*)))"
+                                " 1 0))"))))
+          (should pim-mode)
+          (should (eq process (pvs-process)))
+          (should (eq rpc pim--control))
+          (should (eq socket (pim-rpc-socket pim--control)))
+          (should (> (pim-rpc-serial rpc) old-discovery))
+          (should (eq window (pim-info--window)))
+          (should (eq window (selected-window)))
+          (should (eq pim-info--page 'proof))
+          (should (eq session pim-info--session))
+          (should (eq channel (pim-session-rpc session)))
+          (should (equal id (pim-session-id session))))
+
+        (should-error (pim-restart) :type 'user-error)
+        (pim-info--action "End")
+        (pim-mode-test--wait (lambda () (eq (pim-session-status pim-info--session) 'quit)))
+        (pim-mode-test--idle)
+        (pim-mode-test--press "1 Inspect")
+        (pim-mode-test--idle)
+        (pim-mode-test--press "Cursor")
+        (should-not pim-info-cursor)
+        (should (string-match-p "▸ double " (buffer-string)))
+        (should (string-match-p "▸ beta " (buffer-string)))
+        (should-not (string-match-p "double(x: nat)" (buffer-string)))
+        (pim-mode-test--press "▸ half_TCC1")
+        (search-forward "FORALL")
+        (should (get-text-property (1- (point)) 'face))
+        (pim-mode-test--press "▸ From half")
+        (should (string-match-p "generated" (buffer-string)))
+        (pim-mode-test--press "Fold all")
+        (should-not (string-match-p "FORALL" (buffer-string)))
+        (pim-mode-test--press "Cursor")
+        (pim-mode-test--idle)
+        (should pim-info-cursor)
+        (should (string-match-p "↗ sample.double" (buffer-string)))
+        (should-not (string-match-p "TCCs" (buffer-string)))
+        (pim-info-return)
+        (dolist (pair '((5 . "half_TCC1") (6 . "half_TCC2") (7 . "ratio_TCC1") (8)))
+          (goto-char (point-min))
+          (forward-line (1- (car pair)))
+          (forward-char 2)
+          (pim-info--track)
+          (pim-info--update)
+          (pim-mode-test--idle)
+          (with-current-buffer pim-info--name
+            (should (string-match-p (format "pim_example.pvs:%d:2" (car pair)) (buffer-string)))
+            (should-not (string-match-p "Declaration" (buffer-string)))
+            (should-not (string-match-p "half(x:" (buffer-string)))
+            (should-not (string-match-p "↗" (buffer-string)))
+            (dolist (id '("half_TCC1" "half_TCC2" "ratio_TCC1"))
+              (should (eq (equal id (cdr pair)) (not (null (string-match-p id (buffer-string)))))))))
+        (pim-show-panel)
+        (pim-mode-test--press "2 Proof")
+        (pim-mode-test--press "▸ half_TCC1")
+        (pim-mode-test--press " Prove " t)
+        (pim-mode-test--wait (lambda () (eq (pim-session-status pim-info--session) 'active)))
+        (should (string-suffix-p "#sample#half_TCC1" (pim-session-reference pim-info--session)))
+        (pim-info--action "End")
+        (pim-mode-test--wait (lambda () (eq (pim-session-status pim-info--session) 'quit)))
+        (pim-mode-test--idle)
+        (pim-mode-test--press "4 Requests")
+        (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "list-methods"))
+                  ((symbol-function 'read-string) (lambda (&rest _) "[]")))
+          (pim-mode-test--press "Run method"))
+        (pim-mode-test--idle)
+        (should (string-match-p "show-declaration" (buffer-string)))
+        (pim-info-return)
+        (should (eq (current-buffer) source))
+        (should (eq (selected-window) source-window))
+        ;; A stray WebSocket log line can clobber the legacy ILISP prompt.
+        (should (= 7 (pvs-send-and-wait "(+ 3 4)")))
+        (pim-restart)
+        (pim-mode-test--idle)
+        (should-not (eq rpc pim--control))
+        (should (eq window (pim-info--window)))
+        (should (eq process (pvs-process))))
+      (let ((rpc pim--control))
+        (pim-mode -1)
+        (should-not (pim-info--window))
+        (pim-mode 1)
+        (should (eq rpc pim--control))
+        (pim-mode-test--idle)
+        (pim-mode -1)
+        (pim-restart)
+        (pim-mode-test--idle)
+        (should-not (eq rpc pim--control)))
+      (pim-mode -1)
+      (should-not (pim-info--window))
+      (should (process-live-p process))
+      (pim-disconnect)
+      (pvs-send-and-wait "(pvs-ws:stop-pvs-server)")
+      (princ "PIM passed normal PVS startup, cursor filtering, proof, reload, request, restart and toggle.\n"))))
+
+(when (and noninteractive (getenv "PIM_MODE_TEST"))
+  (unless (file-equal-p default-directory (getenv "PIM_MODE_TEST"))
+    (error "PVS must start in the disposable test workspace"))
+  (setq debug-on-error nil)
+  (with-timeout (65 (princ "PVS launcher timeout\n") (kill-emacs 1))
+    (ert-run-tests-batch-and-exit "^pim-normal-pvs$")))
+
+;;; pim-mode-live-test.el ends here
