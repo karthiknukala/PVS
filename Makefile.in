@@ -84,7 +84,7 @@ endif
 
 ifneq ($(SBCL),)
 SBCL_VERSION = $(shell $(SBCL) --version)
-SBCL_SPACE_SIZE = 6000 # 6Gb, default is 1.8Gb
+SBCL_SPACE_SIZE = 32000 # 32Gb, default is 1.8Gb
 SBCL_STACK_SIZE = 8 # 8Mb, default is 2Mb
 sbcl-rt = $(bindir)/runtime/pvs-sbclisp
 pvs-images += $(sbcl-rt)
@@ -156,7 +156,7 @@ RELEASE_NOTES_TEXI = doc/release-notes/pvs$(VERSION)-release-notes.texi
 SYSTEM_FILES = README.md INSTALL LICENSE NOTICES install-sh \
 	pvs.asd pvs pvsio proveit provethem emacs/pvs.xpm emacs/pvslogo.gif \
 	pvs-tex.sub pvs.sty Examples \
-	$(wildcard lib/*.pvs lib/*.prf lib/*.help) \
+	lib/.pvslib $(wildcard lib/*.pvs lib/*.prf lib/*.help) \
 	lib/pvs.grammar lib/pvs.bnf lib/pvs-style.css \
 	wish/pvs-support.tcl \
 	python $(wildcard doc/release-notes/pvs-release-notes.info) \

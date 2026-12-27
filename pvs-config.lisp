@@ -44,13 +44,6 @@
   ;; Can't directly reference pvs::pvs-init here
   (apply (find-symbol (string :pvs-init) :pvs) nil))
 
-#+cmu
-(defun startup-pvs ()
-  (in-package :pvs)
-  ;; Can't directly reference pvs::pvs-init here
-  (apply (find-symbol (string :pvs-init) :pvs) nil)
-  (lisp::%top-level))
-
 #+sbcl
 (defun startup-pvs ()
   (in-package :pvs)
@@ -181,15 +174,19 @@
 
 #+sbcl
 (defun scrub-runtime-image-state ()
-  (ignore-errors (asdf:clear-system :pvs))
-  (ignore-errors (asdf/source-registry:clear-source-registry))
-  (ignore-errors (asdf/output-translations:clear-output-translations))
-  (ignore-errors (uiop:clear-configuration))
-  (ignore-errors
-    (setf uiop/configuration:*user-cache*
-          (uiop/configuration::compute-user-cache)))
+  ;; Keep loaded code available to ASDF while dropping its build-time files.
+  (let ((loaded (asdf:already-loaded-systems)))
+    (dolist (name (asdf:registered-systems))
+      (let ((system (asdf:registered-system name)))
+        (when (and system (asdf:system-source-file system))
+          (when (member name loaded :test #'string=)
+            (asdf:register-immutable-system name))
+          (asdf:clear-system name)))))
+  (asdf:clear-configuration)
+  (setf asdf:*central-registry* nil
+        uiop/configuration:*user-cache* nil
+        uiop:*temporary-directory* nil)
   (ignore-errors (when (fboundp 'close-pvs-log) (close-pvs-log)))
-  (setf asdf:*central-registry* nil)
   (setq *pvs-log-stream* nil
 	*pvs-log-directory* "~/.pvslog/"
 	*pvs-path* nil))
@@ -221,36 +218,6 @@
 
 #+allegro
 (setq *cltl1-in-package-compatibility-p* t)
-
-#+allegro
-(defun startup-pvs ()
-  (tpl:setq-default *package* (find-package :pvs))
-  (rplacd (assoc 'tpl::*saved-package*
-		 tpl:*default-lisp-listener-bindings*)
-	  'common-lisp:*package*)
-  ;; Can't directly reference pvs::pvs-init here
-  (apply (find-symbol (string :pvs-init) :pvs) nil))
-
-#+cmu
-(defun startup-pvs ()
-  (in-package :pvs)
-  ;; Can't directly reference pvs::pvs-init here
-  (apply (find-symbol (string :pvs-init) :pvs) nil)
-  (lisp::%top-level))
-
-#+sbcl
-(defun startup-pvs ()
-  (in-package :pvs)
-  ;; Turn off compiler warnings
-  (handler-bind ((sb-ext:compiler-note #'muffle-warning))
-    ;; Can't directly call (pvs::pvs-init)
-    (apply (find-symbol (string :pvs-init) :pvs) nil)
-    (sb-impl::toplevel-init)))
-
-#+lucid
-(unless (fboundp 'bye)
-  (defun bye (&optional (exit-status 0))
-    (quit exit-status)))
 
 #+allegro
 (defun bye (&optional (exit-status 0))
