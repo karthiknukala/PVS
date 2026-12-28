@@ -229,6 +229,13 @@ function and then the complete application.
 {"jsonrpc":"2.0","id":10,"result":{"expression":"double(x)","type":"nat","place":[4,32,4,41]}}
 ```
 
+A resolved name can also include a `definition` object in the same
+format as `show-declaration`. Its `filename` and `place` locate the
+declaration in its source file, including when the reference appears
+in a printed TCC or proof formula. To find the declaration at point,
+pass a range covering one character of the identifier. Compound terms
+and names without a source declaration omit `definition`.
+
 The result describes the smallest typed term covering the range. Its
 `place` can be larger than the selection. PVS supplies the static type of
 the checked object, which can be more general than a subtype established
@@ -323,6 +330,19 @@ the PVS operation and leaves those decisions to the caller.
 | `print-importchain`, `print-pvs-file`, `print-theory`, `pvs-print-buffer`, `pvs-print-region` | Choose the text, printer and print command in the client. |
 | `pvs`, `exit-pvs`, `suspend-pvs`, `load-pvs-emacs-patch-files`, `pvs-status`, `reset-pvs`, `pvs-interrupt-subjob` | Manage the host process, extensions, ILISP command queue and process signals locally. For one running proof use `interrupt-proof` with its session ID. |
 | `start-pvs-server`, `stop-pvs-server` | Manage the listener through the host. Starting a stopped listener requires a path independent of the listener itself. |
+
+`pvs-meta-info` reports the running image's `pvs-version` and `build-date`.
+When available, `image-release` gives the full release for the image's
+embedded build revision. Use this for the runtime version and fall back
+to `pvs-version`. The optional `source-release` describes the current
+checkout, which can change while the server is running.
+
+For a two-part version such
+as `8.1`, the server looks for the highest reachable stable `pvs8.1.N`
+tag. If the checkout lacks those tags, it checks for an exact `PVS 8.1.N`
+line in a merge message in the same history. If neither is available,
+clients can display `pvs-version`. A generated Git description ending in
+`.0` does not establish a release.
 
 The patch corrects path serialization in `pvs-meta-info` and the missing
 default proof case in `proof-status`. It also normalizes numeric status

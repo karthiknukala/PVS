@@ -33,7 +33,7 @@
 
 (defun pim-mode-test--selection (text type &optional prefix)
   "Select TEXT backwards, checking the rendered TYPE and the active mark."
-  (let ((transient-mark-mode t) (panel (derived-mode-p 'pim-panel-mode))
+  (let ((transient-mark-mode t)
         (serial (pim-rpc-serial pim--control)))
     (save-excursion
       (goto-char (point-max))
@@ -48,20 +48,18 @@
       (if type
           (let ((label (concat "Type  " type)))
             (should (equal pim-info--type-label label))
-            (if panel
-                (should (equal (overlay-get pim-info--type-overlay 'after-string)
-                               (concat "\n" label)))
-              (with-current-buffer pim-info--name
-                (should (string-match-p (regexp-quote label) (buffer-string)))
-                (should-not (string-match-p "↗" (buffer-string))))))
+            (with-current-buffer pim-frame--context
+              (should (string-match-p (regexp-quote label) (buffer-string)))
+              (should-not (string-match-p "↗" (buffer-string))))
+            (with-current-buffer pim-info--name
+              (should-not (string-match-p (regexp-quote label) (buffer-string)))))
         (should-not pim-info--type-label)
         (should (= serial (pim-rpc-serial pim--control))))
       (deactivate-mark))
     (pim-info--track)
     (pim-info--update)
     (pim-mode-test--idle)
-    (should-not pim-info--type-label)
-    (should-not pim-info--type-overlay)))
+    (should-not pim-info--type-label)))
 
 (ert-deftest pim-normal-pvs ()
   (should (autoloadp (symbol-function 'pim-mode)))
@@ -95,13 +93,24 @@
       (should (eq process pim--host-process))
       (should (equal pim--checked (pim--source-version)))
       (should-not (buffer-modified-p))
-      (should (equal (plist-get (pim-info--at-definition pim-info--context) :declname)
+      (should (equal (plist-get pim-info--definition :declname)
                      "double"))
       (should (> (length (cdr (assoc "sample" pim-info--tcc-cache))) 0))
+      (with-current-buffer pim-frame--header
+        (should (string-match-p "Prototype Verification System" (buffer-string)))
+        (should (string-match-p "[0-9]+\\.[0-9]+" pim-frame--version)))
+      (dolist (page '(proof presentation generalization settings inspect))
+        (pim-info-page page)
+        (pim-mode-test--idle)
+        (pim-mode-test--selection "double(x)" "nat")
+        (with-current-buffer pim-frame--context
+          (goto-char (point-min))
+          (search-forward "↗ sample.double")
+          (should (button-at (1- (point))))))
       (pim-mode-test--selection "double" "[nat -> nat]")
       (pim-mode-test--selection "double(x)" "nat")
       (pim-mode-test--selection "double(x) = x + x" "boolean")
-      (should (equal (plist-get (pim-info--at-definition pim-info--context) :declname)
+      (should (equal (plist-get pim-info--definition :declname)
                      "double"))
       (let ((window (pim-info--window)) (rpc pim--control))
         (should (equal frames (frame-list)))
@@ -183,7 +192,7 @@
                          after-load-functions)))
               (call-interactively #'pim-reload))
             (dolist (module '("pim-render.el" "pim-rpc.el" "pim-proof.el" "pim-server.el"
-                              "pvs-interaction-mode.el" "pim-panel.el" "pim-mode.el"))
+                              "pvs-interaction-mode.el" "pim-frame.el" "pim-panel.el" "pim-mode.el"))
               (should (member module loaded))))
           (pim-mode-test--idle)
           (should (= 1 (pvs-send-and-wait
@@ -215,6 +224,8 @@
         (pim-mode-test--selection "p!1" "bool")
         (pim-mode-test--press "Cursor")
         (should-not pim-info-cursor)
+        (should-not (pim-frame--window pim-frame--context))
+        (should (pim-frame--window pim-frame--header))
         (pim-mode-test--selection "p!1" nil)
         (pim-mode-test--press "Cursor")
         (pim-mode-test--press "beta.2")
@@ -334,7 +345,9 @@
         (pim-mode-test--press "Cursor")
         (pim-mode-test--idle)
         (should pim-info-cursor)
-        (should (string-match-p "↗ sample.double" (buffer-string)))
+        (should-not (string-match-p "↗ sample.double" (buffer-string)))
+        (with-current-buffer pim-frame--context
+          (should (string-match-p "↗ sample.double" (buffer-string))))
         (should-not (string-match-p "TCCs" (buffer-string)))
         (pim-info-return)
         (dolist (pair '((5 . "half_TCC1") (6 . "half_TCC2") (7 . "ratio_TCC1") (8)))

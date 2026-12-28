@@ -166,7 +166,11 @@ def check_server(socket, source):
 
     file = source.name
     formula = f"{source}#sample#alpha"
-    assert call("pvs-meta-info")["pvs-path"]
+    meta = call("pvs-meta-info")
+    assert meta["pvs-path"]
+    for key in ("source-release", "image-release"):
+        if key in meta:
+            assert meta[key].startswith(meta["pvs-version"] + ".")
     call("proof-overview", file, fails=True)
     assert call("typecheck-importchain", file)[0]["id"] == "sample"
     overview = call("proof-overview", str(source))
@@ -177,8 +181,11 @@ def check_server(socket, source):
     assert rows["half_TCC1"]["kind"] == "tcc" and rows["half_TCC1"]["place"] is None
     assert rows["premise"]["status"] == "read-only" and rows["premise"]["kind"] == "axiom"
     assert call("find-theory", "sample")["text"].startswith("sample: THEORY")
-    assert call("show-declaration", file, [4, 34])["declname"] == "double"
-    assert call("expression-type", "source", file, [4, 32, 4, 38])["type"] == "[nat -> nat]"
+    declaration = call("show-declaration", file, [4, 34])
+    assert declaration["declname"] == "double"
+    name = call("expression-type", "source", file, [4, 32, 4, 38])
+    assert name["type"] == "[nat -> nat]"
+    assert name["definition"] == declaration
     assert call("expression-type", "source", file, [4, 32, 4, 41]) == {
         "expression": "double(x)", "type": "nat", "place": [4, 32, 4, 41]
     }
@@ -207,7 +214,13 @@ def check_server(socket, source):
     a = call("step-proof", formula)["states"][-1]["id"]
     b = call("prove", f"{source}#sample#beta")[-1]["id"]
     assert a != b
-    assert call("refresh-proofstate", a)[-1]["id"] == a
+    initial = call("refresh-proofstate", a)[-1]
+    assert initial["id"] == a
+    text = initial["sequent"]["succedents"][0]["formula"]
+    col = text.index("double")
+    ref = call("expression-type", "sequent", a, [1, col, 1, col + 1],
+               initial["unique-ps-id"], 1, text)
+    assert ref["definition"] == name["definition"]
     assert call("refresh-proofstate", b)[-1]["id"] == b
     assert call("ancestry", a)["documents"]
     snapshot = call("proof-context", b)

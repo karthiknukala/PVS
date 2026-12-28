@@ -395,14 +395,54 @@
 
 ;;; Corrections for headless servers
 
+(defun pim-source-release (version revision)
+  "Look for a stable PVS release in the history of this source checkout."
+  (when (and revision (cl-ppcre:scan "^[0-9]+[.][0-9]+$" version))
+    (let* ((number (format nil "~a[.][1-9][0-9]*" (cl-ppcre:quote-meta-chars version)))
+           (tag-pattern (format nil "^pvs~a$" number))
+           (announcement (format nil "^PVS ~a$" number)))
+      (flet ((git (&rest args)
+               (ignore-errors
+                 (uiop:run-program (cons "git" args) :directory pvs::*pvs-path*
+                                   :output :lines :error-output nil))))
+        ;; Git descriptions synthesized by PVS can end in ".0" even when
+        ;; no release tag was fetched. Only accept an actual stable tag or
+        ;; the exact release line in an upstream merge message.
+        (or (loop for tag in (git "tag" "--merged" revision "--sort=-version:refname"
+                                  "--list" (format nil "pvs~a.*" version))
+                  when (cl-ppcre:scan tag-pattern tag) return (subseq tag 3))
+            (loop for line in (git "log" "--merges" "-1" "--format=%B" "--extended-regexp"
+                                   (format nil "--grep=~a" announcement) revision "--")
+                  when (cl-ppcre:scan announcement line) return (subseq line 4)))))))
+
+(defun pim-image-release (version source-revision source-release)
+  "Resolve the Git description saved in the image at build time."
+  (let ((description (and (boundp 'pvs::*pvs-git-describe*) pvs::*pvs-git-describe*)))
+    (when (stringp description)
+      (or (cl-ppcre:register-groups-bind (revision) ("-g([0-9a-f]+)$" description)
+            (if (and source-revision (uiop:string-prefix-p revision source-revision))
+                source-release
+                (pim-source-release version revision)))
+          ;; At an exact tag, git describe omits the commit suffix.
+          (cl-ppcre:register-groups-bind (series) ("^pvs([0-9]+[.][0-9]+)[.][1-9][0-9]*$"
+                                                 description)
+            (when (equal series version) (subseq description 3)))))))
+
 (defrequest pvs-meta-info ()
-  "Report installation and version information. Serialize pathnames as strings."
+  "Report installation details and the releases of the running image and source checkout."
   (labels ((portable (value)
              (typecase value
                (pathname (namestring value))
                (cons (cons (portable (car value)) (portable (cdr value))))
                (t value))))
-    (portable (pvs:pvs-meta-info))))
+    (let* ((meta (pvs:pvs-meta-info))
+           (vcs (cdr (assoc "version-control" meta :test #'equal)))
+           (revision (cdr (assoc "long-hash" vcs :test #'equal)))
+           (release (pim-source-release pvs::*pvs-version* revision))
+           (image (pim-image-release pvs::*pvs-version* revision release)))
+      (when release (push (cons "source-release" release) meta))
+      (when image (push (cons "image-release" image) meta))
+      (portable meta))))
 
 (defrequest proof-status (formula)
   "Return the recorded proof status, or null when no proof or status has been recorded."
@@ -1178,6 +1218,16 @@ Optionally include the sequent of one node in this snapshot."
        (or (> (aref span 2) (third range))
            (and (= (aref span 2) (third range)) (>= (aref span 3) (fourth range))))))
 
+(defun pim-expression-definition (term)
+  ;; A rendered name has coordinates in the printed formula. Use the
+  ;; resolution of the original typed name for its source coordinates.
+  (when (and (pvs::name-expr? term) (not (pvs::simple-decl? term)))
+    (let* ((resolution (pvs::resolution term))
+           (decl (and resolution (pvs::declaration resolution)))
+           (theory (and (pvs::declaration? decl) (pvs:place decl) (pvs:module decl))))
+      (when (and theory (or (pvs::from-prelude? theory) (pvs::filename theory)))
+        (obj (pvs::json-decl-list decl (pvs::ptype-of decl) theory))))))
+
 (defun pim-expression-info (term span range)
   (when (pim-covers-range-p span range)
     (let ((type (cond ((typep term 'pvs::formula-decl)
@@ -1194,9 +1244,13 @@ Optionally include the sequent of one node in this snapshot."
                                   (+ (aref span 1) (length name)))
                           span)))
           (when (pim-covers-range-p place range)
-            (obj `(("expression" . ,(or name (pvs:str term)))
-                   ("type" . ,(pvs:str type))
-                   ("place" . ,place)))))))))
+            ;; Some generated declarations have no printable signature.
+            ;; An unavailable link must not hide a checked type.
+            (let ((definition (ignore-errors (pim-expression-definition term))))
+              (obj `(("expression" . ,(or name (pvs:str term)))
+                     ("type" . ,(pvs:str type))
+                     ("place" . ,place)
+                     ,@(when definition `(("definition" . ,definition))))))))))))
 
 (defun pim-source-type (file range)
   ;; Search only the saved, checked declaration. A read during a proof
@@ -1252,7 +1306,8 @@ Optionally include the sequent of one node in this snapshot."
 
 (defrequest expression-type (kind reference place &optional node-id formula-number rendered)
   "Type of the smallest checked expression spanning a half-open range in
-source, a TCC definition, or a visible or hidden proof formula."
+source, a TCC definition, or a visible or hidden proof formula.
+For a resolved name with source coordinates, also return its declaration."
   (unless (and (listp place) (= (length place) 4)
                (every (lambda (n) (and (integerp n) (not (minusp n)))) place)
                (plusp (first place))

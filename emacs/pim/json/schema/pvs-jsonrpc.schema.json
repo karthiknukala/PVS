@@ -287,7 +287,8 @@
       "properties": {
         "expression": {"type": "string", "description": "PVS rendering of the matched term. Its layout can differ from the selected text."},
         "type": {"type": "string", "description": "Static type on the checked PVS object, including resolved overloads and local binders. Additional subtype judgements are not enumerated."},
-        "place": {"$ref": "#/$defs/Span", "description": "Full range of that term in the same coordinate system as the input range."}
+        "place": {"$ref": "#/$defs/Span", "description": "Full range of that term in the same coordinate system as the input range."},
+        "definition": {"$ref": "#/$defs/DeclarationInfo", "description": "For a resolved name with a source location, its declaration in the defining file. The nested place uses file coordinates, even for a TCC or sequent. Omitted for compound expressions and names without a source declaration."}
       },
       "required": ["expression", "type", "place"],
       "additionalProperties": false
@@ -647,7 +648,9 @@
     "MetaInfo": {
       "type": "object",
       "properties": {
-        "pvs-version": {"type": "string"},
+        "pvs-version": {"type": "string", "description": "Version reported by the running PVS image. This can be a two-part series such as 8.1."},
+        "image-release": {"type": "string", "pattern": "^[0-9]+[.][0-9]+[.][1-9][0-9]*$", "description": "Stable release identified from the revision saved in the running Lisp image at build time. Omitted when unknown. For the runtime version, prefer this field and fall back to pvs-version."},
+        "source-release": {"type": "string", "pattern": "^[0-9]+[.][0-9]+[.][1-9][0-9]*$", "description": "Stable release identified in the source checkout for this PVS series. Omitted when unknown. This may differ from the running image after a source update."},
         "pvs-path": {"type": "string"},
         "lisp-version": {"type": "string"},
         "emacs-version": {"anyOf": [{"type": "string"}, {"type": "null"}]},
@@ -672,7 +675,7 @@
             {"type": "null"}
           ]
         },
-        "build-date": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        "build-date": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "Build timestamp of the running Lisp image, independent of the source release date."}
       },
       "required": ["pvs-version", "pvs-path", "lisp-version"],
       "additionalProperties": true,
@@ -6184,7 +6187,7 @@
     },
     "pvs-meta-info": {
       "title": "pvs-meta-info",
-      "description": "Report installation and version information. Serialize pathnames as strings.",
+      "description": "Report installation details and the releases of the running image and source checkout.",
       "x-group": "Corrections for headless servers",
       "x-source": "correction",
       "allOf": [{"$ref": "#/$defs/RequestEnvelope"}],

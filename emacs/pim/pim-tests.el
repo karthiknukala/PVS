@@ -417,8 +417,10 @@
   (should-error (pim-info--params "typecheck" "[") :type 'user-error))
 
 (ert-deftest pim-cursor-switches-context-and-rejects-late-replies ()
-  (let ((pim-mode t) (pim-info-cursor t) (pim-info--page 'inspect)
-        pim-info--point pim-info--context pim-info--timer pim-info--source-window)
+  (let ((pim-mode t) (pim-info-cursor t) (pim-info--page 'presentation)
+        (pim--control (pim-rpc--new :state 'open)) (pim--methods ["show-declaration"])
+        pim-info--point pim-info--context pim-info--timer pim-info--source-window
+        pim-info--definition pim-info--hover calls)
     (save-window-excursion
       (with-temp-buffer
         (switch-to-buffer (current-buffer))
@@ -427,23 +429,30 @@
         (set-buffer-modified-p nil)
         (goto-char (point-min))
         (unwind-protect
-            (progn
+            (cl-letf (((symbol-function 'pim-info--checked-source-p) (lambda (_) t))
+                      ((symbol-function 'pim-rpc-call)
+                       (lambda (_ method params resolve _reject)
+                         (should (equal method "show-declaration"))
+                         (push (cons params resolve) calls))))
               (pim-info--track)
               (pim-info--update)
-              (let ((at pim-info--context))
-                (should (pim-info--valid-p at))
-                (pim-info-toggle-cursor)
-                (should-not (pim-info--valid-p at)))
+              (should (equal (caar calls) ["/tmp/test.pvs" [1 0]]))
+              (pim-info-toggle-cursor)
               (let ((outline pim-info--context))
                 (forward-line)
                 (pim-info--track)
                 (pim-info--update)
                 (should (eq outline pim-info--context))
+                (should (= 1 (length calls)))
                 (pim-info-toggle-cursor)
-                (should-not (pim-info--valid-p outline))
                 (should (= 2 (pim-info--at-line pim-info--context)))
-                (insert "!")
-                (should-not (pim-info--valid-p pim-info--context))))
+                (should (equal (caar calls) ["/tmp/test.pvs" [2 0]]))
+                (funcall (cdar calls) '(:declname "second"))
+                (funcall (cdr (cadr calls)) '(:declname "first"))
+                (should (equal (plist-get pim-info--definition :declname) "second"))
+                (pim-info-toggle-cursor)
+                (funcall (cdar calls) '(:declname "second"))
+                (should-not pim-info--definition)))
           (when (timerp pim-info--timer) (cancel-timer pim-info--timer)))))))
 
 (ert-deftest pim-selection-maps-multiline-text-without-ui-padding ()
@@ -471,7 +480,7 @@
   (let ((pim-mode t) (pim-info-cursor t) (pim-info--page 'proof)
         (pim--control (pim-rpc--new :state 'open))
         (pim--methods ["expression-type"]) (transient-mark-mode t)
-        pim-info--region pim-info--queried pim-info--type-label pim-info--type-overlay
+        pim-info--region pim-info--queried pim-info--type-label pim-info--hover
         pim-info--source-window pim-info--point pim-info--context pim-info--timer
         pim-info--pending-render pim-info--session calls)
     (save-window-excursion
@@ -513,7 +522,6 @@
                 (pim-info-toggle-cursor)
                 (funcall (cdar calls) '(:type "real"))
                 (should-not pim-info--type-label)
-                (should-not pim-info--type-overlay)
                 (should-not pim-info--pending-render)
                 (pim-info--track)
                 (pim-info--update)
@@ -688,9 +696,7 @@
       (let* ((pim-info--point (point-marker))
              (decl (pim-info--declaration-at theory 3 20))
              (at (make-pim-info--at
-                  :source (current-buffer) :theory "T" :decl decl
-                  :definition '(:declname "f" :theoryid "T" :filename "/tmp/example.pvs"
-                                :place [3 18 3 32] :decl-ppstring "f(x: nat): real = 1/x"))))
+                  :source (current-buffer) :theory "T" :decl decl)))
         (should-not (pim-info--declaration-at theory 4 0))
         (should (equal (pim-info--origin-id theory decl) "f_2"))
         (with-temp-buffer
@@ -714,10 +720,79 @@
     (should pim-mode)))
 
 
+(ert-deftest pim-point-in-rendered-proof-has-a-source-link ()
+  (let ((pim-mode t) (pim-info-cursor t) (pim-info--page 'proof)
+        (pim--methods ["expression-type"]) (pim--control (pim-rpc--new :state 'open))
+        pim-info--region pim-info--hover pim-info--definition pim-info--point)
+    (save-window-excursion
+      (with-temp-buffer
+        (switch-to-buffer (current-buffer))
+        (pim-panel-mode)
+        (let ((inhibit-read-only t) (pim-session (make-pim-session :id "p-1")))
+          (pim-proof--insert-side [(:labels [1] :formula "double(x) = 0")]
+                                  '(:unique-ps-id "p-2") nil))
+        (search-backward "double")
+        (forward-char 2)
+        (cl-letf (((symbol-function 'pim-rpc-call)
+                   (lambda (_ method params resolve _reject)
+                     (should (equal method "expression-type"))
+                     (should (equal params ["sequent" "p-1" [1 2 1 3] "p-2" 1 "double(x) = 0"]))
+                     (funcall resolve '(:type "[nat -> nat]" :definition
+                                        (:declname "double" :filename "a.pvs"
+                                         :theoryid "A" :place [3 2 3 29]))))))
+          (pim-info--update)
+          (should (equal (plist-get pim-info--definition :declname) "double"))
+          (should-not (string-match-p "↗" (buffer-string))))))))
+
+(ert-deftest pim-header-formats-available-build-information ()
+  (should (equal (pim-frame--version-text
+                  '(:pvs-version "8.1" :build-date "2026-04-07 07:31:42 +0000"
+                    :version-control (:short-hash "aabbccdd")))
+                 "8.1 (2026-04-07)"))
+  (should (equal (pim-frame--version-text
+                  '(:pvs-version "8.1" :source-release "8.1.7" :image-release "8.1.6"
+                    :build-date "2026-12-13 07:32:21 +0000"
+                    :version-control (:description "pvs8.1.0-0-g1234abcd"
+                                      :short-hash "1234abcd")))
+                 "8.1.6 (2026-12-13)"))
+  (should (equal (pim-frame--version-text '(:pvs-version "8.1" :source-release "8.1.7"))
+                 "8.1"))
+  (should (equal (pim-frame--version-text
+                  '(:pvs-version "8.1" :version-control (:description "pvs8.1.0-0-gabcd")))
+                 "8.1"))
+  (should (equal (pim-frame--version-text '(:pvs-version "8.1.12")) "8.1.12"))
+  (should (equal (pim-frame--version-text '(:pvs-version "8.1")) "8.1"))
+  (should (equal (pim-frame--version-text nil) "")))
+
+(ert-deftest pim-header-moves-into-the-panel-on-reload ()
+  (let ((pim-mode t) (pim-info-cursor nil) (pim-info--page 'presentation)
+        (pim-info-window-width 34) (pim-frame--version "8.1.7 (2026-12-27)")
+        (source (selected-window)) (height (window-total-height)))
+    (save-window-excursion
+      (unwind-protect
+          (let* ((old (display-buffer-in-side-window
+                       (get-buffer-create pim-frame--header) '((side . top) (slot . 0))))
+                 (panel (pim-info--show))
+                 (header (pim-frame--window pim-frame--header)))
+            (should-not (window-live-p old))
+            (should (= (window-total-height source) height))
+            (should (= (window-left-column header) (window-left-column panel)))
+            (should (= (nth 3 (window-edges header)) (window-top-line panel)))
+            (should-not (pim-frame--window pim-frame--context))
+            (with-current-buffer (window-buffer header)
+              (should (= 2 (count-lines (point-min) (point-max))))
+              (should (equal (string-trim-left (buffer-substring-no-properties
+                                                (point-min) (line-end-position)))
+                             "PVS Prototype Verification System"))
+              (should (string-suffix-p pim-frame--version (buffer-string)))))
+        (pim-info--stop)))))
+
 (ert-deftest pim-info-side-window-buttons-and-cleanup ()
   (let ((pim-mode t) (pim-info--page 'inspect) pim-info--context
         pim-info--source-window pim-info--session
-        (source (selected-window)) (frames (frame-list)))
+        (pim-info-cursor t) (source (selected-window)) (frames (frame-list))
+        (source-height (window-total-height))
+        (window-sides-reversed t) (window-sides-slots '(nil nil 1 nil)))
     (save-window-excursion
       (unwind-protect
           (progn
@@ -729,6 +804,25 @@
               (should (window-dedicated-p window))
               (delete-other-windows source)
               (should (eq window (pim-info--window)))
+              (let ((top (pim-frame--window pim-frame--header))
+                    (bottom (pim-frame--window pim-frame--context))
+                    (height (window-total-height window)))
+                (should (= source-height (window-total-height source)))
+                (should (eq (window-parameter top 'window-side) 'right))
+                (should (= (window-left-column top) (window-left-column window)))
+                (should (= (nth 2 (window-edges top)) (nth 2 (window-edges window))))
+                (should (= (window-top-line top) (window-top-line source)))
+                (should (= (nth 3 (window-edges top)) (window-top-line window)))
+                (should (= (window-left-column bottom) (window-left-column window)))
+                (should (= (nth 3 (window-edges window)) (window-top-line bottom)))
+                (should (= (nth 3 (window-edges bottom)) (nth 3 (window-edges source))))
+                (pim-info-toggle-cursor)
+                (should-not (window-live-p bottom))
+                (should-not (get-buffer pim-frame--context))
+                (should (eq top (pim-frame--window pim-frame--header)))
+                (should (> (window-total-height window) height))
+                (pim-info-toggle-cursor)
+                (should (= height (window-total-height window))))
               (pim-show-panel)
               (should (eq window (selected-window)))
               (should (derived-mode-p 'pim-panel-mode))
@@ -749,12 +843,18 @@
               (call-interactively (key-binding "q"))
               (should (eq source (selected-window)))
               (delete-window window)
+              (should-not (pim-frame--window pim-frame--header))
+              (should-not (pim-frame--window pim-frame--context))
               (pim-show-panel)
+              (should (pim-frame--window pim-frame--header))
+              (should (pim-frame--window pim-frame--context))
               (should (eq (window-parameter (selected-window) 'window-side) 'right))
               (should (equal frames (frame-list)))))
         (pim-info--stop))
       (should (eq source (selected-window)))
       (should-not (pim-info--window))
+      (should-not (get-buffer pim-frame--header))
+      (should-not (get-buffer pim-frame--context))
       (should-not (memq #'pim-info--track post-command-hook)))))
 
 ;;; pim-tests.el ends here
