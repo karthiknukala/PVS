@@ -24,9 +24,10 @@ required. Restart without `-L` to return to the stock registry.
 
 The reference image here is PVS 8.1 on SBCL. The registry contained 41
 methods before this patch, including `generate-random-instances` and
-`generate-test-cases` from the loaded extensions. The patch adds 198 names
-and corrects two existing handlers. Some builds have a different set of
-extensions. Start each connection by discovering the actual capabilities.
+`generate-test-cases` from the loaded extensions. The patch adds 199 names,
+corrects two existing handlers and extends the three specification LaTeX
+exports. Some builds have a different set of extensions. Start each
+connection by discovering the actual capabilities.
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"list-methods","params":[]}
@@ -97,6 +98,37 @@ against that method's reply schema. The root schema alone cannot distinguish,
 for example, a proof script string from a directory string. `Exchange` is
 a validation convenience, never a message to transmit. JSON Schema cannot
 assert that the request and response ids are equal.
+
+## Documented LaTeX exports
+
+The patch extends `latex-theory`, `latex-pvs-file` and `latex-importchain`
+without changing their parameters or `main-file` result. They render saved
+documentation between blocks of PVS output. The client can open the
+returned path under `pvstex/`. No compiler runs during export. Use
+`typecheck` on the saved revision before exporting. If two writes have
+the same whole-second file timestamp, `[path, null, true]` forces PVS
+to refresh its source positions without sending replacement text.
+
+A block begins with `% @tex theory` on the line after the theory's `BEGIN`
+or `% @tex declaration` immediately above a declaration. Each line of
+LaTeX starts with `% | `. Use `% |` for a blank line. Terminate with
+`% @endtex`. The [Presentation example](../../README.md#presentation)
+shows both kinds of block together. Regular comments and incomplete
+blocks are ignored. A standalone document contributes its preamble to
+the main file and its body to the annotated location. Treat all TeX
+from these sources and their imports as executable input when compiling.
+
+## Source outline
+
+After typechecking a saved file, use `source-outline` to locate theories
+and declarations on that same revision. For example, `x, y: VAR nat` has
+one row with label `x, y`. Match by span because names can be overloaded.
+The result includes imports and assumptions and excludes generated TCCs.
+Positions use one-based lines and zero-based character columns.
+
+```json
+{"jsonrpc":"2.0","id":20,"method":"source-outline","params":["test.pvs"]}
+```
 
 ## A source and proof session
 

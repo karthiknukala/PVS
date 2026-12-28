@@ -32,8 +32,8 @@ image's version and build date appear on the right, moving to a second
 line in narrow panels. Terminals show `PVS` in place of the image.
 
 Use `M-x pim-show-panel` to focus or reopen it. Press `q` to return to the source
-and leave the panel visible. At a rule prompt use `C-c C-z` instead. Outside
-the prompt, press `?` for help.
+and leave the panel visible. In a rule prompt or TeX editor use `C-c C-z` instead.
+Outside those editors, press `?` for help.
 
 Use **`M-x pim-reload`** after editing the PIM Emacs sources or the Lisp
 patch. It loads the runtime `.el` files, bootstrap and JSON-RPC methods,
@@ -50,7 +50,7 @@ edits need only `M-x pim-reload`.
 | --- | --- |
 | `1` Exploration | Use **Cursor** or `c` to switch between following point and a folded declaration outline. Press `t` to check the saved file. |
 | `2` Development | Check proof status for the theory at point. Expand a formula or TCC and choose **Prove**. Use **Switch…** to change attempts. |
-| `3` Presentation | Reserved. The page is empty. |
+| `3` Presentation | Export the current theory, file or import chain to LaTeX and view the compiled PDF. With **Cursor** on, write and preview TeX comments for the declaration or theory at point. |
 | `4` Generalization | Reserved. The page is empty. |
 | `5` Settings | Toggle **Cursor** or **Auto-check**, open **Customize…**, restart the listener, read recent messages or expand **Full log**. Click **Run method…** or press `a` to call a method with a JSON array of arguments. Try `list-methods` with `[]`. |
 
@@ -92,6 +92,84 @@ Hover over the type to see which term it matched. A selection must belong
 to one expression in saved, typechecked source or one rendered PVS fragment.
 Panel controls, Lisp commands and script text have no PVS type. An older
 sequent can be inspected only while PVS retains the corresponding node.
+
+### Presentation
+
+Open **3 Presentation** on a saved, typechecked file. **Theory**, **File**
+and **Import chain** call the PVS LaTeX exporter for the indicated scope.
+Follow **Open** to visit the main `.tex` file under `pvstex/`. These controls
+also work with **Cursor** off.
+
+Export includes saved `@tex` documentation. Each theory's introduction
+appears after `BEGIN`, followed by the documentation for each declaration
+immediately above its PVS text. This works for imported theories as well.
+The exporter leaves ordinary PVS comments out. Save the draft first to
+include changes. Export creates LaTeX files without running a compiler.
+
+PVS supplies the document class. For a complete LaTeX document, the
+exporter moves its preamble into the main file and inserts its body at
+the documented location. Identical preambles are included once. Use
+compatible packages and macro names across the theories you export.
+Only compile exports from sources and libraries you trust.
+
+Choose **Compile PDF** beside the exported file to build it and display
+the first page in Presentation. PIM saves the PDF beside the main `.tex`
+file in `pvstex/`. **Cancel** stops a build. A failed build shows its
+diagnostic and leaves the previous PDF intact. After editing PVS text or
+saving a comment, export again to include the changes.
+
+- **Prev** and **Next** (`p` and `n`) turn pages. The page fits the pane
+  by default. Zoom with `+` and `-`, pan with `←` and `→`, and press
+  **Fit** (`0`) to restore the full width.
+- **Back** (`b`) returns to the editor with the draft intact. **View PDF**
+  reopens the last page without compiling again.
+
+Building requires `lualatex` or `pdflatex`. PIM runs two passes with shell
+escape disabled. In-pane viewing needs graphical Emacs with PNG support
+and either Ghostscript (`gs`) or Poppler (`pdftoppm`). PIM renders one page
+at a time. You can still build the PDF if viewing is unavailable.
+
+With **Cursor** on, put point in a declaration or on the opening name of
+a theory. Type in **TeX source** in the same pane. For example, try
+
+```tex
+For $n \in \mathbb{N}$, doubling is additive.
+\[ f(n+m) = 2(n+m) = f(n) + f(m). \]
+```
+
+- **Preview** (`C-c C-c`) displays the result below the draft. Fragments
+  use `article` with `amsmath` and `amssymb`. You can also paste a complete
+  document starting with `\documentclass`. Edit the draft and press
+  **Preview** again to refresh it.
+- **Save comment** (`C-c C-s`) writes the current draft directly into the
+  visited `.pvs` file. It goes immediately above the declaration or just
+  after the theory's `BEGIN`. Subsequent saves replace this block. Clear the
+  draft and save to remove it. PIM checks the target again before writing
+  and requires the source to be saved, current and free of active proofs.
+- **Revert** discards the current draft. Move among declarations or tabs
+  to keep several unsaved drafts while the source buffer stays open.
+  `C-c C-z` returns to the source. `C-c 1` through `C-c 5` switch tabs.
+
+For example, a theory and its first declaration can have adjacent comments.
+
+```pvs
+sample: THEORY
+BEGIN
+  % @tex theory
+  % | Operations on $\mathbb{N}$.
+  % @endtex
+  % @tex declaration
+  % | \[ f(n) = 2n. \]
+  % @endtex
+  f(n: nat): nat = n + n
+END sample
+```
+
+Preview is optional. It needs graphical Emacs with PNG support, `latex`
+and `dvipng` on `exec-path` or in `/Library/TeX/texbin`. Only preview TeX
+you trust. PIM runs it on demand in a temporary directory with shell
+escape disabled. Keep the document self-contained. Editing, saving and
+PVS export work without the preview tools.
 
 ### Checking a theory
 
@@ -258,8 +336,10 @@ Visit a local `.pvs` file and run `M-x pvs-interaction-mode`. Use the
 ## How it works
 
 - `pvs-interaction-mode.el` defines a standalone source major mode. It
-  sends only the saved path to `typecheck`. The server writes its optional
-  content argument to disk. Source changes invalidate the cached index.
+  passes the saved path to `typecheck` and never supplies source text.
+  If a TeX save shares the preceding file timestamp to the second, PIM
+  uses `[path, null, true]` to refresh declaration positions. Otherwise
+  PVS can reuse the earlier line numbers.
 - `pim-frame.el` places the header and optional context section in the
   PIM column. It reads `pvs-meta-info` after method discovery and uses
   the server's `pvs-version` when `image-release` is unavailable. The
@@ -267,6 +347,11 @@ Visit a local `.pvs` file and run `M-x pvs-interaction-mode`. Use the
 - `pim-panel.el` uses `proof-overview` to get theory spans and formula
   statuses in one request. It loads TCC text on expansion and keeps the
   file outline available on servers without this request.
+- `pim-tex.el` uses `source-outline` for checked theory and declaration
+  spans, including imports and variable declarations. Its export actions
+  send a single saved path or qualified theory reference. The local
+  Lisp patch interleaves documentation on a copy of the theory used
+  only for LaTeX output. It leaves the checked declarations intact.
 - `pim-panel.el` tracks the active region and translates its endpoints
   into PVS coordinates. `expression-type` uses the checked source tree or
   the printed formula's mapping to typed subterms. Replies for a different
@@ -323,5 +408,6 @@ switching between the overview
 and a draft, proofs across theories, Settings, the message log,
 the Run method button, ILISP, reloading with a partially typed rule,
 branch folding, undo, sequent selection, partial and completed scripts,
-switching attempts, TCC filtering, listener restart and toggling the panel
+switching attempts, TCC filtering, listener restart, TeX comment round trips,
+all three LaTeX export actions and toggling the panel
 while preserving the host process.

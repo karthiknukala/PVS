@@ -16,6 +16,8 @@
 (defvar-local pim--formulas nil "Qualified formula names and source ranges.")
 (defvar-local pim--checked nil "Connection, file and text version of the index.")
 (defvar-local pim--checking nil)
+(defvar-local pim--force-reparse nil
+  "Request fresh source positions when PVS cannot detect a same-second save.")
 (defvar-local pim--theories nil "Last successful typecheck response.")
 (defvar-local pim--check-error nil "Latest typecheck error for this source version.")
 (defvar pim-typecheck-hook nil "Hook run in the source when a typecheck finishes.")
@@ -54,9 +56,9 @@
     (setq pim--checked nil pim--checking t pim--check-error nil pim--theories nil)
     (message "Typechecking %s…" (file-name-nondirectory file))
     ;; The optional second argument is written to disk by the PVS server.
-    ;; Only send the path, even when the user edits while this is in flight.
+    ;; A forced parse skips this slot with JSON null. Never upload buffer text.
     (pim-rpc-call
-     rpc "typecheck" (vector file)
+     rpc "typecheck" (if pim--force-reparse (vector file :null t) (vector file))
      (lambda (theories)
        (when (buffer-live-p source)
          (with-current-buffer source
@@ -65,7 +67,7 @@
                          (verify-visited-file-modtime source)))
                (pim--report "Source changed. Discarded the typecheck result")
              (setq pim--formulas (pim--formula-index theories)
-                   pim--theories theories pim--checked version)
+                   pim--theories theories pim--checked version pim--force-reparse nil)
              (message "Checked %s · %d theories · %d provable formulas"
                       (file-name-nondirectory file) (length theories) (length pim--formulas))
              (when continuation (funcall continuation)))

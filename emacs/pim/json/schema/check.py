@@ -135,6 +135,114 @@ def local_server(pvs, directory):
                     proc.terminate()
 
 
+def check_latex(call, directory):
+    """Documented exports keep TeX outside alltt and the source tree intact."""
+    base = directory / "foundation.pvs"
+    base.write_text(r"""foundation: THEORY
+BEGIN
+  % @tex theory
+  % | \section{Imported theory}
+  % @endtex
+  % @tex declaration
+  % | \textbf{Units} $x$.
+  % @endtex
+  units: nat = 1
+END foundation
+""")
+    source = directory / "manual.pvs"
+    source.write_text(r"""manual: THEORY
+BEGIN % unrelated
+  % @tex theory
+  % | An introduction.
+  % |
+  % | Second paragraph.
+  % @endtex
+  % @tex declaration
+  % | The import.
+  % @endtex
+  IMPORTING foundation
+  % @tex declaration
+  % | The pair.
+  % @endtex
+  x, y: VAR nat
+  % @tex declaration
+  % | \documentclass[12pt]{article}
+  % | \newcommand{\docnumber}{42}
+  % | \begin{document}
+  % | First overload \docnumber. % trailing comment
+  % | \end{document}
+  % @endtex
+  bump(n: int): int = n + 1
+  % @tex declaration
+  % | Second overload.
+  % | \[ f(x) = x + 2. \]
+  % @endtex
+  bump(n: real): real = n + 2
+  % ordinary PVS comment
+  % @tex declaration
+  % | unfinished block
+  last: bool = TRUE
+END manual
+
+vacant: THEORY
+BEGIN
+  % @tex theory
+  % | No declarations.
+  % @endtex
+END vacant
+
+bounds[n: nat]: THEORY
+BEGIN
+  % @tex theory
+  % | Bounds on $n$.
+  % @endtex
+  ASSUMING
+    % @tex declaration
+    % | Lower bound.
+    % @endtex
+    minimum: ASSUMPTION 1 < n
+  ENDASSUMING
+END bounds
+""")
+    saved = source.read_bytes()
+    call("typecheck", str(base))
+    call("typecheck", str(source))
+    outline = call("source-outline", str(source))
+    ref = f"{source}#manual"
+    for method in ("latex-theory", "latex-importchain", "latex-pvs-file"):
+        main = Path(call(method, str(source) if method == "latex-pvs-file" else ref)["main-file"])
+        root = main.read_text()
+        assert root.count(r"\documentclass") == 1
+        assert root.index(r"\newcommand{\docnumber}") < root.index(r"\begin{document}")
+        spec = (main.parent / "manual.tex").read_text()
+        assert "ordinary PVS comment" not in spec and "unfinished block" not in spec
+        assert "@tex" not in spec and "@endtex" not in spec and r"\documentclass" not in spec
+        code = re.findall(r"\\begin\{alltt\}(.*?)\\end\{alltt\}", spec, re.S)
+        assert len(code) == 5
+        assert r"\pvskey{BEGIN}" in code[0] and r"\pvskey{IMPORTING}" in code[1]
+        assert r"\pvskey{VAR}" in code[2] and r"\pvsid{bump}" in code[3] and r"\pvsid{bump}" in code[4]
+        for note, index in [("An introduction.\n\nSecond paragraph.", 1), ("The import.", 1),
+                            ("The pair.", 2), (r"First overload \docnumber. % trailing comment", 3),
+                            (r"\[ f(x) = x + 2. \]", 4)]:
+            assert spec.count(note) == 1
+            prefix = spec[:spec.index(note)]
+            assert prefix.count(r"\begin{alltt}") == prefix.count(r"\end{alltt}") == index
+        if method == "latex-importchain":
+            assert r"\input{foundation}" in root
+            imported = (main.parent / "foundation.tex").read_text()
+            assert imported.index(r"\section{Imported theory}") < imported.index(r"\textbf{Units}")
+        if method == "latex-pvs-file":
+            assert r"\input{vacant}" in root
+            empty = (main.parent / "vacant.tex").read_text()
+            assert (empty.index(r"\pvskey{BEGIN}") < empty.index("No declarations.")
+                    < empty.index(r"\pvskey{END}"))
+            bounds = (main.parent / "bounds.tex").read_text()
+            assert (bounds.index("Bounds on $n$.") < bounds.index(r"\pvskey{ASSUMING}")
+                    < bounds.index("Lower bound.") < bounds.index(r"\pvsid{minimum}"))
+    assert call("source-outline", str(source)) == outline and source.read_bytes() == saved
+
+
+
 def check_server(socket, source):
     counter = 0
 
@@ -171,8 +279,12 @@ def check_server(socket, source):
     for key in ("source-release", "image-release"):
         if key in meta:
             assert meta[key].startswith(meta["pvs-version"] + ".")
+    call("source-outline", file, fails=True)
     call("proof-overview", file, fails=True)
     assert call("typecheck-importchain", file)[0]["id"] == "sample"
+    outline = call("source-outline", str(source))
+    assert [row["id"] for row in outline[0]["decls"]] == ["double", "alpha", "beta", "half", "premise"]
+    assert outline[1] == {"id": "empty", "place": [9, 0, 11, 9], "decls": []}
     overview = call("proof-overview", str(source))
     assert overview[0]["place"] == [1, 0, 8, 10]
     assert overview[1] == {"id": "empty", "place": [9, 0, 11, 9], "formulas": []}
@@ -273,6 +385,19 @@ def check_server(socket, source):
     call("proof-command", d, "(quit)")
     call("show-current-proof", "not-a-session", fails=True)
     call("refresh-proofstate", c, fails=True)
+    extra = source.with_name("outline.pvs")
+    extra.write_text(
+        "outline: THEORY\nBEGIN\n"
+        "  x, y: VAR nat\n"
+        "  choice: DATATYPE\n  BEGIN\n    one: one?\n    two: two?\n  END choice\n"
+        "END outline\n"
+    )
+    call("typecheck", str(extra))
+    assert call("source-outline", str(extra))[0]["decls"] == [
+        {"id": "x, y", "place": [3, 2, 3, 15]},
+        {"id": "choice", "place": [4, 2, 8, 12]},
+    ]
+    check_latex(call, source.parent)
     print(f"Checked the registry, all help signatures and {counter} WebSocket exchanges.")
 
 

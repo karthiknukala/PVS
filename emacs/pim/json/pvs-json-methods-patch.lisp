@@ -817,6 +817,243 @@
                             (string-downcase (pvs::proof-status-symbol decl))
                             "read-only"))))))
 
+(defun pim-inline-start (decl lines)
+  ;; PVS records the place of an inline datatype at DATATYPE, after
+  ;; its name and colon.  Locate that name without modifying the AST.
+  (let* ((place (pvs:place decl))
+         (name (string (pvs:id decl)))
+         (pattern (format nil "(?<![\\w?])~a(?=\\s*(?:[\\[:]|$))"
+                          (cl-ppcre:quote-meta-chars name))))
+    (loop for row downfrom (aref place 0) to 1
+          for line = (aref lines (1- row))
+          for col = (cl-ppcre:scan pattern line :end (or (position #\% line) (length line)))
+          when col return (vector row col)
+          finally (error "Could not locate datatype ~a in the source" name))))
+
+(defun pim-source-declarations (theory)
+  ;; Include VAR declarations (omitted by json-theory) and IMPORTING.
+  ;; Collapse a comma chain into one span, starting at its first name.
+  (let ((rows nil) (names nil) (start nil) (lines nil))
+    (dolist (decl (append (pvs::assuming theory) (pvs::theory theory)))
+      (when (and (or (pvs::declaration? decl) (pvs::importing? decl)
+                     (pvs::inline-recursive-type? decl))
+                 (pvs:place decl) (not (pvs:generated-by decl)))
+        (unless start
+          (setq start
+                (if (pvs::inline-recursive-type? decl)
+                    (pim-inline-start
+                     decl (or lines (setq lines (coerce (uiop:read-file-lines
+                                                         (pim-theory-file theory)) 'vector))))
+                    (pvs:place decl))))
+        (push (if (pvs::importing? decl)
+                  (pvs:str (pvs:theory-name decl))
+                  (princ-to-string (or (pvs:id decl) (pvs:kind-of decl))))
+              names)
+        (unless (and (not (pvs::inline-recursive-type? decl)) (pvs::chain? decl))
+          (let ((end (pvs:place decl)))
+            (push (obj `(("id" . ,(format nil "~a~{~a~^, ~}"
+                                         (if (pvs::importing? decl) "IMPORTING " "")
+                                         (nreverse names)))
+                         ("place" . ,(vector (aref start 0) (aref start 1)
+                                             (aref end 2) (aref end 3)))))
+                  rows))
+          (setq names nil start nil))))
+    (coerce (nreverse rows) 'vector)))
+
+(defrequest source-outline (file)
+  "Return the checked theory and declaration spans as written in FILE.
+Include assumptions and imports, omit generated declarations and group chains."
+  (pvs::with-pvs-file (name) file
+    (let ((theories (pvs::get-theories name)))
+      (unless (and theories (every #'pvs::typechecked? theories))
+        (error "Typecheck ~a before requesting a source outline" file))
+      (map 'vector
+           (lambda (theory)
+             (obj `(("id" . ,(string (pvs:id theory)))
+                    ("place" . ,(pvs:place theory))
+                    ("decls" . ,(pim-source-declarations theory)))))
+           theories))))
+
+;;; TeX documentation for the three specification exports.
+;;; Use the checked declaration ranges, never a name search in rendered TeX.
+(defvar *pim-tex-sources* nil)
+(defvar *pim-tex-preambles* nil)
+
+(defun pim-tex-source (theory)
+  (when (and *pim-tex-sources* (pvs:place theory) (pvs::filename theory)
+             (not (pvs::from-prelude? theory)) (not (pvs:generated-by theory)))
+    (let ((path (pim-theory-file theory)))
+      (or (gethash path *pim-tex-sources*)
+          (when (probe-file path)
+            (setf (gethash path *pim-tex-sources*)
+                  (coerce (uiop:read-file-lines path) 'vector)))))))
+
+(defun pim-tex-blocks (theory lines)
+  ;; Anchor theory blocks to BEGIN and declaration blocks to the following
+  ;; source line. Only complete blocks with a "% |" prefix on each line count.
+  (let ((start (1- (aref (pvs:place theory) 0)))
+        (end (min (length lines) (aref (pvs:place theory) 2)))
+        (blocks (make-hash-table)) first-body-line introduction kind parts)
+    (loop for i from start below end
+          for line = (string-left-trim '(#\Space #\Tab) (aref lines i))
+          for tag = (string-right-trim '(#\Space #\Tab #\Return) line)
+          do (when (and (not first-body-line)
+                        (cl-ppcre:scan "(?i)^[^%]*\\bBEGIN\\b" line))
+               (setq first-body-line (1+ i)))
+             (cond
+               ((string= tag "% @tex declaration") (setq kind :declaration parts nil))
+               ((string= tag "% @tex theory")
+                (setq kind (and (eql i first-body-line) :theory)
+                      parts nil))
+               ((and kind (or (string= line "% |") (uiop:string-prefix-p "% | " line)))
+                (push (if (= (length line) 3) "" (subseq line 4)) parts))
+               ((and kind (string= tag "% @endtex"))
+                (when parts
+                  (let ((text (format nil "~{~a~^~%~}" (nreverse parts))))
+                    (if (eq kind :theory)
+                        (setq introduction text)
+                        ;; The following line, in PVS's one-based coordinates.
+                        (setf (gethash (+ i 2) blocks) text))))
+                (setq kind nil parts nil))
+               (t (setq kind nil parts nil))))
+    (values introduction blocks)))
+
+(defun pim-tex-fragment (text)
+  ;; A complete preview document contributes a body and, if present,
+  ;; its packages and definitions.  PVS supplies the outer document.
+  (cl-ppcre:register-groups-bind (preamble body)
+      ("(?ms)^\\s*\\\\document(?:class|style)\\s*(?:\\[[^]]*\\]\\s*)?\\{[^}]+\\}(.*?)\\\\begin\\{document\\}(.*)\\\\end\\{document\\}" text)
+    (unless (cl-ppcre:scan "^\\s*$" preamble)
+      (pushnew preamble *pim-tex-preambles* :test #'equal))
+    (return-from pim-tex-fragment body))
+  text)
+
+;; Only the printer's shallow copy contains these separators.  Use a unique
+;; printer token rather than searching the output for a rendered identifier.
+(defclass pim-tex-note ()
+  ((text :initarg :text :reader pim-tex-text)))
+
+(defvar *pim-tex-separator*)
+(defvar *pim-tex-notes*)
+(defmethod pvs::chain? ((note pim-tex-note)) nil)
+(defmethod pvs:generated-by ((note pim-tex-note)) nil)
+(defmethod pvs::pp-tex* ((note pim-tex-note))
+  (push (pim-tex-text note) *pim-tex-notes*)
+  (write-string *pim-tex-separator*))
+
+(defun pim-tex-decorate (decls lines blocks)
+  (let ((result nil))
+    (dolist (decl decls)
+      (when (and (plusp (hash-table-count blocks))
+                 (not (pvs:generated-by decl)) (pvs:place decl))
+        (let* ((place (if (pvs::inline-recursive-type? decl)
+                          (pim-inline-start decl lines)
+                          (pvs:place decl)))
+               (line (aref place 0))
+               (block (gethash line blocks)))
+          (when block
+            (push (make-instance 'pim-tex-note :text block) result)
+            (remhash line blocks))))
+      (push decl result))
+    (nreverse result)))
+
+(defun pim-tex-write-note (texts)
+  ;; Defer raw TeX to the substitution pass, so Unicode, math delimiters
+  ;; and line breaks bypass the PVS symbol formatter.
+  (let ((token (pvs::make-new-tex-string 2)))
+    (setf (gethash token pvs::*pvs-tex-substitution-hash*)
+          (format nil "\\end{alltt}~%~
+                       ~{\\begingroup~%\\setlength{\\parindent}{0pt}~%~
+                       ~a~%\\par\\endgroup~%~^\\smallskip~%~}~
+                       \\begin{alltt}~%"
+                  texts))
+    (write-string token)))
+
+(defun pim-tex-interleave (spec intro)
+  ;; The first BEGIN is the theory's, even with ASSUMING or nested datatypes.
+  ;; Consume the pretty-printer's inter-declaration blank lines at a break,
+  ;; preserving indentation of the PVS code that follows.
+  ;; A short substitution token can also be a suffix of a longer token.
+  ;; Require a token boundary (no preceding DEL, the printer's prefix).
+  (let ((notes (nreverse *pim-tex-notes*)))
+    (when intro
+      (let ((begin (pvs::get-pp-tex-keyword 'pvs::begin)))
+        (setq spec (cl-ppcre:regex-replace (concatenate 'string "(?<!\\x7f)" begin) spec
+                                           (concatenate 'string begin *pim-tex-separator*))))
+      (push intro notes))
+    (let* ((pattern (format nil "[ \\t\\n]*(?<!\\x7f)~a[ \\t\\n]*\\n" *pim-tex-separator*))
+           (parts (cl-ppcre:split pattern spec)))
+      (unless (= (length parts) (1+ (length notes)))
+        (error "Unable to locate a TeX documentation boundary"))
+      (write-string (pop parts))
+      ;; Adjacent theory and first-declaration notes share one break.
+      (loop while notes
+            do (pim-tex-write-note
+                (loop collect (pim-tex-fragment (pop notes))
+                      while (equal (first parts) "") do (pop parts)))
+               (write-string (pop parts))))))
+
+(defmethod pvs::pp-tex* :around ((theory pvs::module))
+  (let ((lines (pim-tex-source theory)))
+    (unless lines (return-from pvs::pp-tex* (call-next-method)))
+    (multiple-value-bind (intro blocks) (pim-tex-blocks theory lines)
+      (if (or intro (plusp (hash-table-count blocks)))
+          (let* ((*pim-tex-separator* (pvs::make-new-tex-string 2))
+                 (*pim-tex-notes* nil)
+                 (copy (pvs::copy theory
+                                  :assuming (pim-tex-decorate (pvs::assuming theory) lines blocks)
+                                  :theory (pim-tex-decorate (pvs::theory theory) lines blocks)))
+                 (spec (with-output-to-string (*standard-output*) (call-next-method copy))))
+            (pim-tex-interleave spec intro))
+          (call-next-method)))))
+
+(defun pim-tex-export (exporter reference)
+  ;; GET-TEX-SUBSTITUTIONS resets the printer's special variables.  Keep
+  ;; them local to this request, including all its imported theories.
+  (let* ((*pim-tex-sources* (make-hash-table :test #'equal))
+         (*pim-tex-preambles* nil)
+         (pvs::*latex-files* nil)
+         (pvs::*latex-substitutions* nil)
+         (pvs::*latex-newcommands-list* nil)
+         (pvs::*latex-id-length-list* nil)
+         (pvs::*latex-id-macro-list* nil)
+         (pvs::*latex-fun-sym-length-list* nil)
+         (pvs::*latex-fun-sym-macro-list* nil)
+         (pvs::*latex-keyword-list* nil)
+         (pvs::*latex-keyword-length-list* nil)
+         (pvs::*latex-id-strings* (make-hash-table :test #'eq))
+         (pvs::*latex-keyword-strings* (make-hash-table :test #'eq))
+         (pvs::*latex-funsym-strings* (make-hash-table :test #'eq))
+         (pvs::*pvs-tex-substitution-hash* (make-hash-table :test #'equal))
+         (main (funcall exporter reference)))
+    (when main
+      (when *pim-tex-preambles*
+        (let* ((tex (uiop:read-file-string main))
+               (pos (search "\\begin{document}" tex)))
+          (unless pos (error "No document environment in ~a" main))
+          (with-open-file (out main :direction :output :if-exists :supersede)
+            (write-string tex out :end pos)
+            (dolist (preamble (reverse *pim-tex-preambles*)) (write-line preamble out))
+            (write-string tex out :start pos))))
+      `(("main-file" . ,(namestring main))))))
+
+(defrequest latex-theory (theoryref)
+  "Export a checked theory with its saved @tex documentation."
+  (pim-tex-export #'pvs::latex-theory theoryref))
+
+(defrequest latex-importchain (theoryref)
+  "Export a checked theory and its imports with their saved @tex documentation."
+  (pim-tex-export #'pvs::latex-usingchain theoryref))
+
+(defrequest latex-pvs-file (filename &optional content)
+  "Export all theories with their saved @tex documentation. CONTENT replaces FILENAME."
+  (when content
+    (check-type content string)
+    (with-open-file (out filename :direction :output :if-exists :supersede)
+      (write-string content out)))
+  (pim-tex-export #'pvs::latex-pvs-file filename))
+
+
 (defrequest proof-overview (file)
   "List the checked theories of FILE, their source spans, and the current
 status of every formula and TCC. Does not typecheck, run or save proofs."

@@ -6,6 +6,7 @@
 (require 'pim-render)
 (require 'pvs-interaction-mode)
 (require 'pim-frame)
+(require 'pim-tex)
 
 (defvar pim-mode)
 (defvar pim--directory)
@@ -89,7 +90,9 @@ When off, Exploration shows a folded declaration outline."
   "Show the panel beside the source and return its window without selecting it."
   (let ((buf (get-buffer-create pim-info--name)))
     (with-current-buffer buf
-      (unless (derived-mode-p 'pim-panel-mode) (pim-panel-mode)))
+      (unless (derived-mode-p 'pim-panel-mode) (pim-panel-mode))
+      (pim-info--mode-line)
+      (add-hook 'kill-buffer-hook #'pim-tex--stop-pdfs nil t))
     (let ((window (or (pim-info--window)
                       (display-buffer-in-side-window
                        buf `((side . right) (slot . 1)
@@ -162,7 +165,7 @@ When off, Exploration shows a folded declaration outline."
                        (not (file-remote-p buffer-file-name)))))
       (when source
         ;; Invalidate an outstanding read when revisiting another source.
-        (unless (eq (current-buffer) (pim-info--source)) (setq pim-info--overview nil))
+        (unless (eq (current-buffer) (pim-info--source)) (setq pim-info--overview nil pim-tex--outline nil))
         (setq pim-info--source-window (selected-window))
         (unless (markerp pim-info--point) (setq pim-info--point (make-marker)))
         (set-marker pim-info--point (point)))
@@ -283,47 +286,56 @@ When off, Exploration shows a folded declaration outline."
 (defun pim-info--status-page-p ()
   (and (eq pim-info--page 'proof) (not pim-info--session)))
 
-(defun pim-info--current-theory ()
-  "Locate point using PVS theory spans, including headers and empty theories."
-  (when (vectorp pim-info--overview)
+(defun pim-info--current-theory (&optional theories)
+  "Locate point in THEORIES or the proof overview, including empty theories."
+  (unless theories (setq theories pim-info--overview))
+  (when (vectorp theories)
     (let ((line (line-number-at-pos))
           (column (save-excursion (skip-chars-forward " \t") (- (point) (line-beginning-position))))
           best)
-      (seq-doseq (theory pim-info--overview)
+      (seq-doseq (theory theories)
         (when-let ((span (plist-get theory :place)))
           (when (or (< (aref span 0) line)
                     (and (= (aref span 0) line) (<= (aref span 1) column)))
             (setq best theory))))
-      (plist-get (or best (seq-first pim-info--overview)) :id))))
+      (plist-get (or best (seq-first theories)) :id))))
 
-(defun pim-info--read-overview (at)
-  "Request a single snapshot for the checked file, independent of point."
-  (cond
-   ((vectorp pim-info--overview)
-    (setf (pim-info--at-theory at) (pim-info--current-theory)))
-   ((and (not pim-info--overview) (seq-contains-p pim--methods "proof-overview"))
+(defun pim-info--read-index (slot method)
+  "Cache one METHOD snapshot in the source buffer's SLOT for this typecheck."
+  (when (and (not (symbol-value slot)) (seq-contains-p pim--methods method))
     (let* ((source (current-buffer)) (version pim--checked) (token (list 'loading))
            (finish
             (lambda (result)
               (when (pim-info--checked-source-p source)
                 (with-current-buffer source
-                  (when (and (eq token pim-info--overview) (equal version pim--checked))
-                    (setq pim-info--overview result)
-                    (when (pim-info--status-page-p) (pim-info--update t))))))))
-      (setq pim-info--overview token)
-      (pim-rpc-call (pim--control) "proof-overview" (vector buffer-file-name)
-                    finish finish)))))
+                  (when (and (eq token (symbol-value slot)) (equal version pim--checked))
+                    (set slot result)
+                    (when (if (eq slot 'pim-info--overview) (pim-info--status-page-p)
+                            (eq pim-info--page 'presentation))
+                      (pim-info--update t))))))))
+      (set slot token)
+      (pim-rpc-call (pim--control) method (vector buffer-file-name) finish finish))))
+
+(defun pim-info--read-overview (at)
+  (pim-info--read-index 'pim-info--overview "proof-overview")
+  (when (vectorp pim-info--overview)
+    (setf (pim-info--at-theory at) (pim-info--current-theory))))
 
 (defun pim-info--same-location-p (old)
   (cond ((= (point) (pim-info--at-position old)) t)
         ((pim-info--following-p) nil)
+        ((eq pim-info--page 'presentation)
+         (and (not pim-info-cursor)
+              (or (not (vectorp pim-tex--outline))
+                  (equal (pim-info--at-theory old)
+                         (pim-info--current-theory pim-tex--outline)))))
         ((pim-info--status-page-p)
          (equal (pim-info--at-theory old) (pim-info--current-theory)))
         (t t)))
 
 
 (defun pim-info--changed ()
-  (setq pim-info--tcc-cache nil pim-info--overview nil)
+  (setq pim-info--tcc-cache nil pim-info--overview nil pim-tex--outline nil)
   (when (eq (current-buffer) (pim-info--source))
     (pim-info--clear-region)
     (setq pim-info--context nil)
@@ -511,6 +523,11 @@ Results are independent of point. Discard replies from an earlier check."
                        (pim--checking "Typechecking…")
                        ((equal version pim--checked)
                         (cond ((pim-info--following-p) (pim-info--inspect at))
+                              ((eq pim-info--page 'presentation)
+                               (pim-info--read-index 'pim-tex--outline "source-outline")
+                               (when (vectorp pim-tex--outline)
+                                 (setf (pim-info--at-theory at)
+                                       (pim-info--current-theory pim-tex--outline))))
                               ((pim-info--status-page-p)
                                (pim-info--read-overview at)
                                (unless pim-info--overview (pim-info--outline-tccs)))
@@ -527,7 +544,7 @@ Results are independent of point. Discard replies from an earlier check."
                                   (and old (pim-info--at-theory old))))))))))))))
 
 (defun pim-info--checked ()
-  (setq pim-info--tcc-cache nil pim-info--overview nil)
+  (setq pim-info--tcc-cache nil pim-info--overview nil pim-tex--outline nil)
   (when (eq (current-buffer) (pim-info--source))
     (setq pim-info--hover nil)
     (pim-info--update t)))
@@ -541,7 +558,7 @@ Results are independent of point. Discard replies from an earlier check."
       (user-error "Finish proofs of this file before rechecking"))
     (pim-typecheck))
   (pim-info--update t)
-  (pim-info-page 'inspect))
+  (unless (eq pim-info--page 'presentation) (pim-info-page 'inspect)))
 
 (defun pim-info--begin (name &optional source)
   (unless (and (pim-info--source) (or (not source) (eq source (pim-info--source))))
@@ -585,7 +602,7 @@ Results are independent of point. Discard replies from an earlier check."
         ;; PVS may have updated dependencies as well as this formula.
         (when (and buffer-file-name
                    (string-prefix-p (concat buffer-file-name "#") (pim-session-reference session)))
-          (setq pim-info--tcc-cache nil pim-info--overview nil))))
+          (setq pim-info--tcc-cache nil pim-info--overview nil pim-tex--outline nil))))
     (if (and selected (eq pim-info--page 'proof))
         (progn
           (pim-info--reset-folds 'proof)
@@ -1195,7 +1212,7 @@ PVS numbers overloaded declarations from one, user declarations first."
                       "Choose a method and enter a JSON array of arguments.\n")))
 
 (defun pim-info--insert-tabs (window)
-  ;; Wrap between whole labels and leave the two reserved pages empty.
+  ;; Wrap between whole labels.
   (cl-loop for (page . label) in pim-info--pages for i from 1
            do (let ((target page) (title (format "%d %s" i label)))
                 (unless (bolp)
@@ -1227,7 +1244,10 @@ PVS numbers overloaded declarations from one, user declarations first."
              (window (pim-info--window))
              (start (and window (window-start window)))
              (pos (if window (window-point window) (point)))
+             (tex-offset (and (not reset) pim-tex--start (>= pos pim-tex--start)
+                              (- pos pim-tex--start)))
              (offset (pim-proof--reset-input pim-panel-mode-map)))
+        (pim-tex--reset-input)
         (erase-buffer)
         (pim-info--insert-tabs window)
         (when (and (not pim--methods) (memq pim-info--page '(inspect proof)))
@@ -1235,8 +1255,11 @@ PVS numbers overloaded declarations from one, user declarations first."
         (pcase pim-info--page
           ('inspect (pim-info--insert-inspect))
           ('proof (pim-info--insert-proof (unless reset offset)))
+          ('presentation
+           (pim-tex--insert (and pim-info--context (pim-info--at-status pim-info--context))
+                            tex-offset))
           ('settings (pim-info--insert-settings)))
-        (goto-char (cond (pim-proof--input-start (point))
+        (goto-char (cond ((or pim-proof--input-start pim-tex--start) (point))
                          (reset (point-min))
                          (t (min pos (point-max)))))
         (when window
@@ -1256,7 +1279,7 @@ PVS numbers overloaded declarations from one, user declarations first."
            (when-let ((source (pim-info--source)))
              (with-current-buffer source (setq pim-info--overview nil)))
            (pim-info--update t))
-          ((and (not (eq page old)) (memq page '(inspect proof))) (pim-info--update t))))
+          ((and (not (eq page old)) (memq page '(inspect proof presentation))) (pim-info--update t))))
   (pim-info--render t))
 
 (defun pim-info--enter ()
@@ -1286,7 +1309,8 @@ PVS numbers overloaded declarations from one, user declarations first."
          do (let* ((target page)
                    (command (lambda () (interactive) (pim-info-page target))))
               (define-key pim-panel-mode-map (number-to-string i) command)
-              (define-key pim-info--input-map (kbd (format "C-c %d" i)) command)))
+              (dolist (map (list pim-info--input-map pim-tex--input-map))
+                (define-key map (kbd (format "C-c %d" i)) command))))
 
 ;; Refresh these bindings when reloading an already-open PIM panel.
 (dolist (item pim-info--actions)
@@ -1301,17 +1325,24 @@ PVS numbers overloaded declarations from one, user declarations first."
   ;; Emacs normally truncates lines in windows narrower than 50 columns.
   (setq-local truncate-partial-width-windows nil)
   (setq-local truncate-lines nil)
-  (setq-local word-wrap t)
+  (setq-local word-wrap t))
+
+(defun pim-info--mode-line ()
+  "Refresh local shortcuts even when PIM was reloaded in an existing pane."
   (setq-local mode-line-format
               '("  PIM  " (pim-proof--input-start
                            "RET send   M-p recall   C-c C-s sequent   C-c C-z source"
-                           "q source   ? help   c Cursor   f fold   p prove   a request"))))
+                           (pim-tex--start
+                            "C-c C-c preview   C-c C-s save comment   C-c C-z source"
+                            (pim-tex--page-width
+                             "n/p page   +/− zoom   ←/→ pan   0 fit   b back"
+                             "q source   ? help   c Cursor   f fold   p prove   a request"))))))
 
 (defun pim-info--connection-changed (rpc reason)
   (pim-frame-connect rpc reason)
   (pim-info--clear-region)
   (when-let ((source (pim-info--source)))
-    (with-current-buffer source (setq pim-info--overview nil)))
+    (with-current-buffer source (setq pim-info--overview nil pim-tex--outline nil)))
   (setq pim-info--connection
         (if reason (concat reason " · M-x pim-restart")
           (format "%s  ·  %d methods" (pim-rpc-url rpc) (length pim--methods))))
@@ -1336,6 +1367,7 @@ PVS numbers overloaded declarations from one, user declarations first."
 (defconst pim-info--hooks
   '((post-command-hook . pim-info--track)
     (window-size-change-functions . pim-frame--draw-header)
+    (window-size-change-functions . pim-tex--resize-pdf)
     (after-save-hook . pim-info--changed)
     (after-revert-hook . pim-info--changed)
     (kill-buffer-hook . pim-info--killed)
@@ -1354,6 +1386,11 @@ PVS numbers overloaded declarations from one, user declarations first."
   (when (or open (pim-info--window)) (pim-info--show)))
 
 (defun pim-info--detach ()
+  (pim-tex--stop-pdfs)
+  (when-let ((panel (get-buffer pim-info--name)))
+    (with-current-buffer panel
+      (pim-tex--cancel-preview)
+      (pim-tex--reset-input)))
   (pim-info--clear-region)
   (setq pim-info--pending-render nil)
   (dolist (entry pim-info--hooks) (remove-hook (car entry) (cdr entry)))

@@ -27,10 +27,11 @@
   (when (featurep 'pim-mode)
     (when (and (not pim--reloading) (bound-and-true-p pim-mode)) (pim-mode -1))
     (dolist (file '("pim-render" "pim-rpc" "pim-proof" "pim-server"
-                    "pvs-interaction-mode" "pim-frame" "pim-panel"))
+                    "pvs-interaction-mode" "pim-frame" "pim-tex" "pim-panel"))
       (load (expand-file-name (concat file ".el") pim--directory) nil t)))
   (require 'pvs-interaction-mode)
-  (require 'pim-frame))
+  (require 'pim-frame)
+  (require 'pim-tex))
 (require 'pim-panel (expand-file-name "pim-panel" pim--directory))
 
 (declare-function pvs-process "pvs-ilisp")
