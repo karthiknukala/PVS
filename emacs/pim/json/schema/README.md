@@ -24,7 +24,7 @@ required. Restart without `-L` to return to the stock registry.
 
 The reference image here is PVS 8.1 on SBCL. The registry contained 41
 methods before this patch, including `generate-random-instances` and
-`generate-test-cases` from the loaded extensions. The patch adds 195 names
+`generate-test-cases` from the loaded extensions. The patch adds 198 names
 and corrects two existing handlers. Some builds have a different set of
 extensions. Start each connection by discovering the actual capabilities.
 
@@ -156,17 +156,104 @@ node id and a stored proof alternative id have separate lifetimes.
   Use `collect-strategy-names` and `proof-help` for discovery.
 - Serialize commands within a worker. Independent proof sessions can
   coexist. Inspect a waiting worker with its id, for example via `ancestry`,
-  `siblings`, `show-current-proof` or `refresh-proofstate`. Inspection of
+  `siblings` or `refresh-proofstate`. Inspection of
   a busy or finished session can return an error. State markers such as
   `"!"` are proof-tree data. Query `prover-status` for worker lifecycle.
+- `proof-context` takes `[proof-id]` and returns the current node, its
+  rule-bearing ancestors and the other branches at the nearest split.
+  It follows the live tree through undo and postponement. For example,
+  `["alpha-0", "alpha.2-0"]` also returns the sequent of that node, including
+  hidden formulas. Use the `unique-ps-id` from the latest snapshot. Node ids
+  can be reused after a step. A missing node returns an error. Neither form
+  advances the worker.
+- `show-current-proof` takes `[proof-id]` and returns that attempt's Lisp
+  script in `documents[0].text`. It works while waiting and after completion
+  or quit if PVS retains the final tree. Unfinished branches contain
+  `(POSTPONE)`. Two sessions for the same declaration can have different
+  scripts. Keep the result if it must survive a server restart. Busy or
+  unknown sessions and missing snapshots return an error. This operation
+  leaves the saved proofs unchanged.
 - `all-proofs-of-formula` returns saved alternatives. Use `proof-script`
-  for editable source. `install-proof` validates the tree, selects a matching
+  for the formula's saved default script. `install-proof` validates the tree, selects a matching
   or new alternative and saves workspace proofs. `mark-proof-as-default`
   and `delete-proof-of-formula` operate on saved ids. Persist those changes
   with `save-all-proofs` and query the alternatives again.
 - `pvsio-start`, `pvsio` and `pvs-ground-evaluator` return an evaluator id.
   For an id of `sample-0`, send `["sample-0","1+2","pvs"]` to `pvsio-eval`.
   Use `["sample-0","quit","pvs"]` to close it. The final result is `"bye!"`.
+
+## Theory proof status
+
+After typechecking a file, read its theory and formula statuses in one request.
+
+```json
+{"jsonrpc":"2.0","id":12,"method":"proof-overview","params":["test.pvs"]}
+```
+
+For the example above, an initially unproved `alpha` gives this result.
+
+```json
+[{"id":"sample","place":[1,0,5,10],"formulas":[
+  {"id":"alpha","place":[4,2,4,49],"kind":"formula","status":"untried"}
+]}]
+```
+
+Each theory includes its full source span, even if it has no formulas.
+For each theory, count all rows except `read-only` as proof obligations.
+Both `proved-complete` and `proved-incomplete` count as proved in PVS.
+The latter still has an incomplete proof chain. Keep `untried`,
+`unfinished` and `unchecked` distinct when listing outstanding work.
+Generated `tcc` rows can have a null source span. Use `show-tccs` for
+their definitions and origins.
+
+This snapshot describes the checked theories in the current PVS process.
+Request it again after a proof ends or after changing a proof alternative.
+Use `prover-status` for the lifecycle of an individual session and
+`show-current-proof` to recover that attempt's script. The snapshot never
+starts a typecheck, advances a proof or writes a proof file.
+
+## Expression types
+
+Use `expression-type` with a nonempty, half-open range. The first line of
+each document or rendered formula is line 1 and the first column is 0.
+In the typechecked `test.pvs` above, the following requests select the
+function and then the complete application.
+
+```json
+{"jsonrpc":"2.0","id":9,"method":"expression-type","params":["source","test.pvs",[4,32,4,38]]}
+{"jsonrpc":"2.0","id":10,"method":"expression-type","params":["source","test.pvs",[4,32,4,41]]}
+```
+
+```json
+{"jsonrpc":"2.0","id":9,"result":{"expression":"double","type":"[nat -> nat]","place":[4,32,4,38]}}
+{"jsonrpc":"2.0","id":10,"result":{"expression":"double(x)","type":"nat","place":[4,32,4,41]}}
+```
+
+The result describes the smallest typed term covering the range. Its
+`place` can be larger than the selection. PVS supplies the static type of
+the checked object, which can be more general than a subtype established
+by a judgement. The result is `null` if no typed term covers the selection.
+
+| Kind | Reference | Coordinate system | Extra arguments |
+| --- | --- | --- | --- |
+| `source` | Path passed to `typecheck` | Saved file | None |
+| `tcc` | `file.pvs#theory#obligation` | Exact `definition` string from `show-tccs` | None |
+| `sequent` | Proof session id | Exact `formula` string from `antecedents` or `succedents` | Node id, signed formula number, entire formula string |
+| `hidden` | Proof session id | Exact `formula` string from `hidden-antecedents` or `hidden-succedents` | Same three proof arguments |
+
+Use the node's `unique-ps-id` and the first element of `labels`. Antecedent
+numbers start at -1 and succedent numbers at 1. Hidden formulas are numbered
+separately. Keep indentation and line breaks from the server, excluding any
+extra display labels. For example, to select `x!1` in `x!1 = x!1` send
+
+```json
+{"jsonrpc":"2.0","id":11,"method":"expression-type","params":["sequent","alpha-0",[1,0,1,3],"alpha-1",1,"x!1 = x!1"]}
+```
+
+Use the actual ids and text from the proof. PVS checks that the node and
+printed formula are still present. A stale formula, a missing node or a
+busy proof yields an error. The request inspects the existing typed
+objects and leaves the proof at its current step.
 
 ## Data, files and side effects
 
@@ -259,7 +346,8 @@ The offline check validates the schema against the Draft 2020-12
 metaschema, checks every request example and patch signature, and rejects
 malformed calls and mismatched reply types. The live check starts its own
 PVS process in a fresh temporary workspace, compares every method and
-signature with the running image, and verifies source lookup, proof
-persistence and two independent proof sessions. A registry difference can
+signature with the running image, and verifies source lookup, expression
+types in source, TCCs and visible and hidden formulas, proof persistence
+and two independent proof sessions. A registry difference can
 indicate that the image has other extensions loaded.
 

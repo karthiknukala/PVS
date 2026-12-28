@@ -7,6 +7,7 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -52,7 +53,8 @@ def check_contract():
         assert method["description"]
         assert all(p["description"] for p in params.get("prefixItems", []))
         check = validator(key)
-        check.validate(example)
+        for case in method["examples"]:
+            check.validate(case)
         check.validate({k: v for k, v in example.items() if k != "id"})
         assert not check.is_valid(dict(example, params=[None] * (params["maxItems"] + 1)))
         without_params = {k: v for k, v in example.items() if k != "params"}
@@ -65,6 +67,10 @@ def check_contract():
     for key, params in [
         ("term-at", ["test.pvs", [0, 3]]),
         ("term-at", ["test.pvs", [3, 2, 1]]),
+        ("expression-type", ["source", "test.pvs", [1, 0]]),
+        ("expression-type", ["source", "test.pvs", [1, 0, 1, 3], "node"]),
+        ("expression-type", ["sequent", "a", [1, 0, 1, 3]]),
+        ("expression-type", ["hidden", "a", [1, 0, 1, 3], "alpha-1", 0, "p!1"]),
         ("proof-command", [42, "(quit)"]),
         ("pvs-remove-bin-files", [False]),
         ("pvsio-eval", ["s-0", "2+3", "other"]),
@@ -72,6 +78,7 @@ def check_contract():
         assert not validator(key).is_valid(dict(sample, method=key, params=params))
     VALIDATOR.validate({"jsonrpc": "2.0", "method": "pvsMessage", "id": 1, "message": "Checking"})
     VALIDATOR.validate({"jsonrpc": "2.0", "method": "list-methods"})
+    assert not validator("proof-context/$defs/reply").is_valid("node")
     reply = {"jsonrpc": "2.0", "result": [], "id": 1}
     VALIDATOR.validate(reply)
     validator("Exchange").validate({"request": sample, "response": reply})
@@ -105,7 +112,18 @@ def local_server(pvs, directory):
                 match = re.search(r"Listening on 127\.0\.0\.1:(\d+)", line)
                 if match:
                     break
-            with connect(f"ws://127.0.0.1:{match[1]}/", proxy=None, max_size=None) as socket:
+            # Clack may announce the port before its acceptor is ready.
+            # Retry only the initial connection, never a proof step.
+            deadline = time.monotonic() + 3
+            while True:
+                try:
+                    socket = connect(f"ws://127.0.0.1:{match[1]}/", proxy=None, max_size=None)
+                    break
+                except ConnectionRefusedError:
+                    if proc.poll() is not None or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.1)
+            with socket:
                 yield socket
         finally:
             if proc.poll() is None:
@@ -149,9 +167,28 @@ def check_server(socket, source):
     file = source.name
     formula = f"{source}#sample#alpha"
     assert call("pvs-meta-info")["pvs-path"]
+    call("proof-overview", file, fails=True)
     assert call("typecheck-importchain", file)[0]["id"] == "sample"
+    overview = call("proof-overview", str(source))
+    assert overview[0]["place"] == [1, 0, 8, 10]
+    assert overview[1] == {"id": "empty", "place": [9, 0, 11, 9], "formulas": []}
+    rows = {row["id"]: row for row in overview[0]["formulas"]}
+    assert rows["alpha"]["status"] == "untried" and rows["alpha"]["kind"] == "formula"
+    assert rows["half_TCC1"]["kind"] == "tcc" and rows["half_TCC1"]["place"] is None
+    assert rows["premise"]["status"] == "read-only" and rows["premise"]["kind"] == "axiom"
     assert call("find-theory", "sample")["text"].startswith("sample: THEORY")
     assert call("show-declaration", file, [4, 34])["declname"] == "double"
+    assert call("expression-type", "source", file, [4, 32, 4, 38])["type"] == "[nat -> nat]"
+    assert call("expression-type", "source", file, [4, 32, 4, 41]) == {
+        "expression": "double(x)", "type": "nat", "place": [4, 32, 4, 41]
+    }
+    assert call("expression-type", "source", file, [4, 39, 4, 40])["type"] == "nat"
+    assert call("expression-type", "source", file, [3, 2, 4, 40]) is None
+    call("expression-type", "source", file, [4, 41, 4, 32], fails=True)
+    tcc = next(t for t in call("show-tccs", "test.pvs#sample") if t["id"] == "half_TCC1")
+    col = tcc["definition"].rindex("x")
+    assert call("expression-type", "tcc", f"{source}#sample#half_TCC1",
+                [1, col, 1, col + 1])["type"] == "real"
     assert any(d["declname"] == "alpha" for d in call("whereis-declaration-used", file, [3, 3]))
     assert call("pvs-sizeof-proofs-theory", "sample")["total"] == 0
     insert = call("add-declaration", file, 4, "triple(x: nat): nat = 3 * x")
@@ -173,10 +210,56 @@ def check_server(socket, source):
     assert call("refresh-proofstate", a)[-1]["id"] == a
     assert call("refresh-proofstate", b)[-1]["id"] == b
     assert call("ancestry", a)["documents"]
+    snapshot = call("proof-context", b)
+    assert not snapshot["ancestors"] and not snapshot["siblings"] and "sequent" not in snapshot
+    step = call("proof-command", b, "(skolem!)")[-1]
+    rendered = step["sequent"]["succedents"][0]["formula"]
+    col = rendered.index("a!1")
+    args = ["sequent", b, [1, col, 1, col + 3], step["unique-ps-id"], 1]
+    assert call("expression-type", *args, rendered)["type"] == "bool"
+    call("expression-type", *args, "stale formula", fails=True)
+    call("expression-type", "sequent", a, *args[2:], rendered, fails=True)
+    snapshot = call("proof-context", b)
+    assert snapshot["ancestors"][0]["rule"].lower() == "(skolem!)"
+    root = snapshot["ancestors"][0]["unique-ps-id"]
+    assert call("proof-context", b, root)["sequent"]["succedents"]
+    call("proof-context", b, "missing-node", fails=True)
     call("proof-command", a, "(quit)")
     assert call("prover-status", b)[0]["status"] == "active"
     call("refresh-proofstate", a, fails=True)
+    partial = call("show-current-proof", b)["documents"][0]["text"]
+    assert "(SKOLEM!)" in partial and "(POSTPONE)" in partial
     call("proof-command", b, "(quit)")
+    assert call("show-current-proof", b)["documents"][0]["text"] == partial
+    assert call("prover-status", b)[0]["status"] == "quit"
+    def beta_status():
+        rows = call("proof-overview", file)[0]["formulas"]
+        return next(row["status"] for row in rows if row["id"] == "beta")
+
+    assert beta_status() == "unfinished"
+    c = call("prove-formula", f"{source}#sample#beta")[-1]["id"]
+    call("proof-command", c, "(grind)")
+    assert call("prover-status", c)[0]["status"] == "proved"
+    assert beta_status() == "proved-complete"
+    complete = call("show-current-proof", c)["documents"][0]["text"]
+    assert "(GRIND)" in complete and "(POSTPONE)" not in complete
+    assert call("show-current-proof", b)["documents"][0]["text"] == partial
+    # Hidden and visible lists are numbered independently. Query the exact
+    # rendered antecedent on both sides of a hide command.
+    d = call("prove", f"{source}#sample#beta")[-1]["id"]
+    call("proof-command", d, "(skolem!)")
+    visible = call("proof-command", d, '(case "b!1")')[-1]
+    for kind, side in (("sequent", "antecedents"), ("hidden", "hidden-antecedents")):
+        state = visible if kind == "sequent" else call("proof-command", d, "(hide -1)")[-1]
+        entry = state["sequent"][side][0]
+        text = entry["formula"]
+        col = text.index("b!1")
+        assert entry["labels"][0] == -1
+        assert call("expression-type", kind, d, [1, col, 1, col + 3],
+                    state["unique-ps-id"], -1, text)["type"] == "bool"
+    call("proof-command", d, "(quit)")
+    call("show-current-proof", "not-a-session", fails=True)
+    call("refresh-proofstate", c, fails=True)
     print(f"Checked the registry, all help signatures and {counter} WebSocket exchanges.")
 
 
@@ -193,7 +276,10 @@ def main():
                 "  double(x: nat): nat = x + x\n"
                 "  alpha: LEMMA FORALL (x: nat): double(x) = x + x\n"
                 "  beta: LEMMA FORALL (a, b: bool): a AND b IMPLIES a\n"
+                "  half(x: real): real = 1 / x\n"
+                "  premise: AXIOM TRUE\n"
                 "END sample\n"
+                "empty: THEORY\nBEGIN\nEND empty\n"
             )
             with local_server(options.pvs.resolve(), source.parent) as socket:
                 check_server(socket, source)

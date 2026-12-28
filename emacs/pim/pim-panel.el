@@ -11,7 +11,7 @@
 (declare-function pim-restart "pim-mode" ())
 
 (defcustom pim-info-delay 0.32
-  "Seconds of idle time before following point in a specification."
+  "Seconds of idle time before following point or inspecting a selection."
   :type 'number :group 'pim)
 
 (defcustom pim-info-auto-check t
@@ -44,7 +44,8 @@ Use a fraction of the frame width or an integer number of columns."
 (defvar pim-info--source-window nil)
 (defvar pim-info--point nil "Marker tracking the latest source position.")
 (defcustom pim-info-cursor t
-  "Follow point in Inspect. When off show the file's declaration outline."
+  "Follow point and show types for selected PVS expressions.
+When off, Exploration shows a folded declaration outline."
   :type 'boolean :group 'pim)
 (defvar-local pim-info--folds nil "Per-source expansion overrides keyed by page and item.")
 (defvar pim-info--timer nil)
@@ -56,6 +57,12 @@ Use a fraction of the frame width or an integer number of columns."
 (defvar pim-info--schema nil)
 (defvar pim-info--context nil)
 (defvar-local pim-info--tcc-cache nil)
+(defvar-local pim-info--overview nil
+  "Checked file's theory and formula statuses, a pending token, or an error.")
+
+;; A reload of an old panel may find a completed proof still selected.
+(when (and pim-info--session (memq (pim-session-status pim-info--session) '(proved quit)))
+  (setq pim-info--session nil))
 
 ;; A new object on each movement makes obsolete replies easy to reject, even
 ;; after going from A to B and back to A while a request is pending.
@@ -113,27 +120,200 @@ Use a fraction of the frame width or an integer number of columns."
   (forward-line (1- (aref place 0)))
   (forward-char (min (aref place 1) (- (line-end-position) (point)))))
 
+;; A region is identified by its buffer, text generation and both endpoints.
+;; Each change gets a fresh object, even after moving away and back.
+(defvar pim-info--region nil "Active selection as (BUFFER TICK BEGIN END).")
+(defvar pim-info--queried nil "Selection already sent to PVS.")
+(defvar pim-info--type-label nil)
+(defvar pim-info--type-overlay nil)
+(defvar pim-info--pending-render nil "Redraw deferred until the panel selection ends.")
+
+(defun pim-info--active-region ()
+  (when (and pim-mode pim-info-cursor (memq pim-info--page '(inspect proof))
+             (or (eq (current-buffer) (pim-info--source))
+                 (derived-mode-p 'pim-panel-mode 'pim-proof-mode))
+             (use-region-p) (< (region-beginning) (region-end)))
+    (list (current-buffer) (buffer-chars-modified-tick) (region-beginning) (region-end))))
+
+(defun pim-info--selecting-source-p ()
+  (and pim-info--region (eq (car pim-info--region) (pim-info--source))))
+
+(defun pim-info--clear-region ()
+  (when (overlayp pim-info--type-overlay) (delete-overlay pim-info--type-overlay))
+  (when (pim-info--selecting-source-p) (setq pim-info--context nil))
+  (setq pim-info--region nil pim-info--queried nil
+        pim-info--type-label nil pim-info--type-overlay nil))
+
 (defun pim-info--track ()
-  "Track the active PVS file, even when Cursor is off."
-  (when (and pim-mode (eq (current-buffer) (window-buffer (selected-window)))
-             buffer-file-name (string-suffix-p ".pvs" buffer-file-name)
-             (not (file-remote-p buffer-file-name)))
-    (setq pim-info--source-window (selected-window))
-    (unless (markerp pim-info--point) (setq pim-info--point (make-marker)))
-    (set-marker pim-info--point (point))
-    (pim-info--schedule)))
+  "Track the active file and, with Cursor on, its selection or a PIM selection."
+  (when (and pim-mode (eq (current-buffer) (window-buffer (selected-window))))
+    (let ((source (and buffer-file-name (string-suffix-p ".pvs" buffer-file-name)
+                       (not (file-remote-p buffer-file-name)))))
+      (when source
+        ;; Invalidate an outstanding read when revisiting another source.
+        (unless (eq (current-buffer) (pim-info--source)) (setq pim-info--overview nil))
+        (setq pim-info--source-window (selected-window))
+        (unless (markerp pim-info--point) (setq pim-info--point (make-marker)))
+        (set-marker pim-info--point (point)))
+      (let* ((region (pim-info--active-region))
+             (changed (not (equal region pim-info--region))))
+        (when changed
+          (pim-info--clear-region)
+          (setq pim-info--region region)
+          (when (pim-info--selecting-source-p) (setq pim-info--context nil))
+          (when (and (not region) pim-info--pending-render) (pim-info--render)))
+        (when (or source changed) (pim-info--schedule))))))
+
+(defun pim-info--coordinates (pos place)
+  "Map POS in a narrowed fragment back to its PVS origin PLACE."
+  (goto-char pos)
+  (let ((line (line-number-at-pos)))
+    (list (+ line (if place (1- (aref place 0)) 0))
+          (+ (- pos (line-beginning-position))
+             (if (and place (= line 1)) (aref place 1) 0)))))
+
+(defun pim-info--region-params (beg end)
+  "Map a selection to one PVS document, excluding UI text and formula labels."
+  (save-excursion
+    (save-restriction
+      (widen)
+      (goto-char beg)
+      (skip-chars-forward " \t\r\n" end)
+      (setq beg (point))
+      (goto-char end)
+      (skip-chars-backward " \t\r\n" beg)
+      (setq end (point))
+      (when (< beg end)
+        (let* ((source (eq (current-buffer) (pim-info--source)))
+               (origin (if source (list "source" buffer-file-name)
+                         (get-text-property beg 'pim-expression)))
+               (inhibit-field-text-motion t))
+          (when (and origin
+                     (or source (not (text-property-not-all beg end 'pim-expression origin))))
+            (unless source
+              (narrow-to-region (or (previous-single-property-change
+                                     (1+ beg) 'pim-expression) (point-min))
+                                (point-max)))
+            (let ((place (nth 2 origin)))
+              (vconcat (list (car origin) (cadr origin)
+                             (vconcat (pim-info--coordinates beg place)
+                                      (pim-info--coordinates end place)))
+                       (nthcdr 3 origin)))))))))
+
+(defun pim-info--display-type ()
+  "Keep a selected PIM row, the mark, and any Rule? draft undisturbed."
+  (when (and pim-info--type-label (get-buffer pim-info--name))
+    (with-current-buffer pim-info--name
+      (if (and (pim-info--selecting-source-p) (eq pim-info--page 'inspect))
+          (pim-info--render t)
+        (save-excursion
+          (let* ((local (eq (current-buffer) (car pim-info--region)))
+                 (inhibit-field-text-motion t)
+                 (window (pim-info--window))
+                 (pos (if local
+                          (progn (goto-char (nth 3 pim-info--region)) (line-end-position))
+                        (if window (window-start window) (point-min)))))
+            (unless (overlayp pim-info--type-overlay)
+              (setq pim-info--type-overlay (make-overlay pos pos)))
+            (move-overlay pim-info--type-overlay pos pos)
+            (overlay-put pim-info--type-overlay (if local 'after-string 'before-string)
+                         (if local (concat "\n" pim-info--type-label)
+                           (concat pim-info--type-label "\n")))))))))
+
+(defun pim-info--region-valid-p (region)
+  (and (eq region pim-info--region) (buffer-live-p (car region))
+       (with-current-buffer (car region) (equal region (pim-info--active-region)))))
+
+(defun pim-info--checked-source-p (source)
+  (and (buffer-live-p source) (eq source (pim-info--source))
+       (with-current-buffer source
+         (and (not (buffer-modified-p)) (verify-visited-file-modtime source)
+              (equal pim--checked (pim--source-version))))))
+
+(defun pim-info--query-region ()
+  "Inspect the actual checked subterm, without evaluating selected text."
+  (when-let* ((region pim-info--region)
+              ((not (eq region pim-info--queried)))
+              ((pim-info--region-valid-p region))
+              ((seq-contains-p pim--methods "expression-type"))
+              (params (with-current-buffer (car region)
+                        (pim-info--region-params (nth 2 region) (nth 3 region)))))
+    ;; Proof views have their own identities, independent of the visited file.
+    (let* ((source (pim-info--source))
+           (proof (member (aref params 0) '("sequent" "hidden")))
+           (finish
+            (lambda (data &optional error-text)
+              (when (and (pim-info--region-valid-p region)
+                         (or proof (pim-info--checked-source-p source)))
+                (setq pim-info--type-label
+                      (if-let ((type (plist-get data :type)))
+                          (propertize (concat (propertize "Type  " 'face 'pim-info-label)
+                                              (pim-render-pvs type))
+                                      'help-echo (plist-get data :expression))
+                        (propertize "No type for this selection" 'face 'shadow
+                                    'help-echo error-text)))
+                (pim-info--display-type)))))
+      (when (or proof (pim-info--checked-source-p source))
+        (setq pim-info--queried region)
+        (pim-rpc-call (pim--control) "expression-type" params finish
+                      (lambda (why) (funcall finish nil why)))))))
 
 (defun pim-info--schedule ()
   (when (timerp pim-info--timer) (cancel-timer pim-info--timer))
   (setq pim-info--timer (run-with-idle-timer pim-info-delay nil #'pim-info--update)))
 
+(defun pim-info--status-page-p ()
+  (and (eq pim-info--page 'proof) (not pim-info--session)))
+
+(defun pim-info--current-theory ()
+  "Locate point using PVS theory spans, including headers and empty theories."
+  (when (vectorp pim-info--overview)
+    (let ((line (line-number-at-pos))
+          (column (save-excursion (skip-chars-forward " \t") (- (point) (line-beginning-position))))
+          best)
+      (seq-doseq (theory pim-info--overview)
+        (when-let ((span (plist-get theory :place)))
+          (when (or (< (aref span 0) line)
+                    (and (= (aref span 0) line) (<= (aref span 1) column)))
+            (setq best theory))))
+      (plist-get (or best (seq-first pim-info--overview)) :id))))
+
+(defun pim-info--read-overview (at)
+  "Request a single snapshot for the checked file, independent of point."
+  (cond
+   ((vectorp pim-info--overview)
+    (setf (pim-info--at-theory at) (pim-info--current-theory)))
+   ((and (not pim-info--overview) (seq-contains-p pim--methods "proof-overview"))
+    (let* ((source (current-buffer)) (version pim--checked) (token (list 'loading))
+           (finish
+            (lambda (result)
+              (when (pim-info--checked-source-p source)
+                (with-current-buffer source
+                  (when (and (eq token pim-info--overview) (equal version pim--checked))
+                    (setq pim-info--overview result)
+                    (when (pim-info--status-page-p) (pim-info--update t))))))))
+      (setq pim-info--overview token)
+      (pim-rpc-call (pim--control) "proof-overview" (vector buffer-file-name)
+                    finish finish)))))
+
+(defun pim-info--same-location-p (old)
+  (cond ((= (point) (pim-info--at-position old)) t)
+        ((pim-info--following-p) nil)
+        ((pim-info--status-page-p)
+         (equal (pim-info--at-theory old) (pim-info--current-theory)))
+        (t t)))
+
+
 (defun pim-info--changed ()
-  (when pim-info--tcc-cache (setq pim-info--tcc-cache nil))
+  (setq pim-info--tcc-cache nil pim-info--overview nil)
   (when (eq (current-buffer) (pim-info--source))
+    (pim-info--clear-region)
     (setq pim-info--context nil)
     (pim-info--schedule)))
 
 (defun pim-info--killed ()
+  (when (memq (current-buffer) (list (car pim-info--region) (pim-info--source)))
+    (pim-info--clear-region))
   (cond ((eq (current-buffer) (pim-info--source))
          (setq pim-info--context nil)
          (set-marker pim-info--point nil)
@@ -141,11 +321,13 @@ Use a fraction of the frame width or an integer number of columns."
         ((and pim-info--session
               (eq (current-buffer) (pim-session-buffer pim-info--session)))
          (setq pim-info--session nil)
+         (pim-info--update t)
          (pim-info--render))))
 
 (defun pim-info-toggle-cursor ()
-  "Toggle between inspecting the source at point and a folded file outline."
+  "Toggle point tracking, selection types and the Exploration outline."
   (interactive)
+  (pim-info--clear-region)
   (setq pim-info-cursor (not pim-info-cursor))
   (unless pim-info-cursor (pim-info--reset-folds 'inspect))
   (when (window-live-p pim-info--source-window)
@@ -238,7 +420,8 @@ Results are independent of point. Discard replies from an earlier check."
     (setf (pim-info--at-theory at) (plist-get theory :id)
           (pim-info--at-decl at) decl)
     (when decl (pim-info--get-tccs (plist-get theory :id)))
-    (when (and (looking-at-p "[[:alnum:]_?+*/=<>-]") (not (nth 4 (syntax-ppss))))
+    (when (and (not (pim-info--selecting-source-p))
+               (looking-at-p "[[:alnum:]_?+*/=<>-]") (not (nth 4 (syntax-ppss))))
       (pim-info--lookup at "show-declaration" (vector file (vector line column))
                         (lambda (value) (setf (pim-info--at-definition at) value))))))
 
@@ -251,6 +434,10 @@ Results are independent of point. Discard replies from an earlier check."
             pim-sessions))
 
 (defun pim-info--update (&optional force)
+  (pim-info--update-source force)
+  (pim-info--query-region))
+
+(defun pim-info--update-source (&optional force)
   "Refresh source context, ignoring obsolete typechecks and late replies."
   (when (and pim-mode (pim-info--source))
     (with-current-buffer (pim-info--source)
@@ -263,8 +450,7 @@ Results are independent of point. Discard replies from an earlier check."
             (unless (and (not force) old
                          (equal version (pim-info--at-version old))
                          (eq (current-buffer) (pim-info--at-source old))
-                         (or (not (pim-info--following-p))
-                             (= (point) (pim-info--at-position old))))
+                         (pim-info--same-location-p old))
               (let ((at (make-pim-info--at
                          :source (current-buffer) :version version :position (point)
                          :line (line-number-at-pos) :column (- (point) (line-beginning-position)))))
@@ -279,18 +465,23 @@ Results are independent of point. Discard replies from an earlier check."
                        (pim--checking "Typechecking…")
                        ((equal version pim--checked)
                         (cond ((pim-info--following-p) (pim-info--inspect at))
-                              ((memq pim-info--page '(inspect proof))
-                               (pim-info--outline-tccs)))
+                              ((pim-info--status-page-p)
+                               (pim-info--read-overview at)
+                               (unless pim-info--overview (pim-info--outline-tccs)))
+                              ((eq pim-info--page 'inspect) (pim-info--outline-tccs)))
                         nil)
                        ((equal version (car pim--check-error)) (cdr pim--check-error))
                        ((not pim-info-auto-check) "Typecheck to inspect this source.")
                        ((pim-info--live-proof-p)
                         "Finish proofs of this file before rechecking edits.")
                        (t (pim-typecheck) "Typechecking…")))
-                (pim-info--render)))))))))
+                (pim-info--render
+                 (and (pim-info--status-page-p) (pim-info--at-theory at)
+                      (not (equal (pim-info--at-theory at)
+                                  (and old (pim-info--at-theory old))))))))))))))
 
 (defun pim-info--checked ()
-  (setq pim-info--tcc-cache nil)
+  (setq pim-info--tcc-cache nil pim-info--overview nil)
   (when (eq (current-buffer) (pim-info--source)) (pim-info--update t)))
 
 (defun pim-info-typecheck ()
@@ -332,33 +523,60 @@ Results are independent of point. Discard replies from an earlier check."
          (if (and name (not choose) (pim-info--following-p)) name
            (completing-read "Theory#formula: " pim--formulas nil t nil nil name)))))))
 
+(defun pim-info-status ()
+  "Show current theory status without ending any running proof."
+  (interactive)
+  (setq pim-info--session nil)
+  (pim-info-page 'proof))
+
+(defun pim-info--session-finished (session)
+  (let ((selected (eq session pim-info--session)))
+    (when selected (setq pim-info--session nil))
+    (when-let ((source (pim-info--source)))
+      (with-current-buffer source
+        ;; PVS may have updated dependencies as well as this formula.
+        (when (and buffer-file-name
+                   (string-prefix-p (concat buffer-file-name "#") (pim-session-reference session)))
+          (setq pim-info--tcc-cache nil pim-info--overview nil))))
+    (if (and selected (eq pim-info--page 'proof))
+        (progn
+          (pim-info--reset-folds 'proof)
+          (pim-info-status))
+      (pim-info--update t))))
+
 (defun pim-info--session-update (session)
-  (when (and (memq (pim-session-status session) '(proved quit)) (pim-info--source))
-    ;; Re-read TCC status and resume any check deferred during the proof.
-    (with-current-buffer (pim-info--source)
-      (when (and buffer-file-name
-                 (string-prefix-p (concat buffer-file-name "#") (pim-session-reference session)))
-        (setq pim-info--tcc-cache nil)
-        (pim-info--update t))))
   (when (and (eq session pim-info--session) (eq pim-info--page 'proof))
     (pim-info--render)))
 
+(defun pim-info--show-attempt (session &optional script)
+  "Revisit SESSION, optionally opening its partial or completed SCRIPT."
+  (unless (and session (buffer-live-p (pim-session-buffer session)))
+    (user-error "No matching proof attempt"))
+  (setq pim-info--session session)
+  (when script
+    (with-current-buffer (pim-session-buffer session)
+      (unless (eq pim-proof--view 'script) (pim-proof-toggle-script))))
+  (pim-info-page 'proof))
+
 (defun pim-info-switch-proof ()
-  "Choose a local session without opening a source window."
+  "Choose a local session or return to the current theory's status."
   (interactive)
   (let ((choices (cl-loop for s in pim-sessions
                           for name = (buffer-name (pim-session-buffer s))
                           when name collect (cons name s))))
     (unless choices (user-error "No PIM proof buffers"))
-    (setq pim-info--session (cdr (assoc (completing-read "Proof: " choices nil t) choices)))
-    (pim-info-page 'proof)))
+    (when (pim-info--source)
+      (setq choices (append choices '(("Theory status" . nil)))))
+    (if-let ((session (cdr (assoc (completing-read "Proof: " choices nil t) choices))))
+        (pim-info--show-attempt session)
+      (pim-info-status))))
+
 
 (defun pim-info--proof-action (command &optional rule)
   (unless (and pim-info--session (buffer-live-p (pim-session-buffer pim-info--session)))
     (user-error "Open a proof first"))
   (with-current-buffer (pim-session-buffer pim-info--session)
-    (if rule (pim-proof-command rule) (call-interactively command)))
-  (pim-info-page 'proof))
+    (if rule (pim-proof-command rule) (call-interactively command))))
 
 
 ;; Prefer discovery over the local schema for the list of callable methods.
@@ -395,7 +613,7 @@ Results are independent of point. Discard replies from an earlier check."
 
 (defun pim-info--result (method body)
   (setq pim-info--request-result (concat method "\n\n" body))
-  (when (eq pim-info--page 'requests) (pim-info--render t)))
+  (when (eq pim-info--page 'settings) (pim-info--render t)))
 
 (defun pim-info-request (method)
   "Call a discovered PVS METHOD with positional JSON arguments."
@@ -415,7 +633,7 @@ Results are independent of point. Discard replies from an earlier check."
                          (concat (gethash "title" param) "  ·  " (gethash "description" param)))
                        (gethash "prefixItems" (gethash "params" (gethash "properties" spec)))
                        "\n"))))
-    (pim-info-page 'requests)
+    (pim-info-page 'settings)
     (let ((params (pim-info--params
                    method (read-string (format "%s(%s) JSON: " method (or signature "…"))
                                        (cons "[]" 2))))
@@ -435,17 +653,26 @@ Results are independent of point. Discard replies from an earlier check."
            (pim-info--result method (propertize why 'face 'error))))
        'json))))
 
-(defconst pim-info--pages '((inspect . "Inspect") (proof . "Proof")
-                            (messages . "Messages") (requests . "Requests")))
+(defconst pim-info--pages
+  '((inspect . "Exploration") (proof . "Development")
+    (presentation . "Presentation") (generalization . "Generalization")
+    (settings . "Settings")))
+
+;; Keep an open diagnostics page accessible across `pim-reload'.
+(when (memq pim-info--page '(messages requests)) (setq pim-info--page 'settings))
+
 (defconst pim-info--actions
-  '(("Rule" "r" pim-proof-command) ("Split" "s" nil "(split)")
+  '(("Split" "s" nil "(split)")
     ("Grind" "g" nil "(grind)") ("Undo" "u" nil "(undo)")
-    ("Hidden" "h" pim-proof-toggle-hidden) ("History" "l" pim-proof-toggle-transcript)
+    ("Hidden" "h" pim-proof-toggle-hidden) ("Commands" "l" pim-proof-toggle-transcript)
+    ("Script" "C-c C-p" pim-proof-toggle-script)
     ("Interrupt" "C-c C-c" pim-proof-interrupt) ("End" "C-c C-q" pim-proof-quit)))
 
 (defun pim-info--action (label)
-  (unless (eq pim-info--page 'proof) (user-error "Select the Proof tab first"))
-  (apply #'pim-info--proof-action (cddr (assoc label pim-info--actions))))
+  (unless (eq pim-info--page 'proof) (user-error "Select Development first"))
+  (if (and (equal label "Script") (not pim-info--session))
+      (pim-info--show-attempt (pim-info--recent-attempt) t)
+    (apply #'pim-info--proof-action (cddr (assoc label pim-info--actions)))))
 
 (defun pim-info--button (label action &optional selected)
   ;; Wrap between controls when the pane is narrow.
@@ -472,6 +699,14 @@ Results are independent of point. Discard replies from an earlier check."
       (pim-info--button "Go to error" (lambda () (pim-info--jump file location))))))
 
 
+(defun pim-info--short-title (title room)
+  "Fit a collapsed identifier in ROOM columns, retaining a distinctive suffix."
+  (if (or (not room) (< room 7) (<= (string-width title) room)) title
+    (let ((tail (min 8 (/ room 2))))
+      (concat (truncate-string-to-width title (- room tail 1)) "…"
+              (truncate-string-to-width title (string-width title)
+                                        (- (string-width title) tail))))))
+
 ;; Each source keeps its own open sections for each page. Store overrides
 ;; only, so a newly encountered declaration always starts collapsed.
 (defun pim-info--fold (key title open &optional detail)
@@ -479,19 +714,30 @@ Results are independent of point. Discard replies from an earlier check."
   (let* ((owner (or (pim-info--source) (current-buffer)))
          (id (cons pim-info--page key))
          (cell (with-current-buffer owner (assoc id pim-info--folds)))
-         (expanded (if cell (cdr cell) open)))
+         (expanded (if cell (cdr cell) open))
+         (window (and detail (pim-info--status-page-p) (pim-info--window)))
+         (indent (if (eq (car-safe key) 'decl) 2 0))
+         ;; Reserve the triangle, two spaces and one column before wrapping.
+         (room (and window (- (min 58 (window-body-width window))
+                              indent (string-width detail) 5)))
+         (short (pim-info--short-title title
+                                       (and (not expanded) (memq (car-safe key) '(decl other))
+                                            room))))
     (unless (bolp) (insert "\n"))
     (insert-text-button
-     (concat (if expanded "▾ " "▸ ") title)
+     (concat (if expanded "▾ " "▸ ")
+             (if (eq title short) title (propertize title 'display short)))
      'line-prefix (pcase (car-safe key) ('decl "  ") ('origin "    ") (_ ""))
      'face 'pim-info-label 'follow-link t 'pim-fold id
-     'help-echo (if expanded "Collapse" "Expand")
+     'help-echo (cond (expanded "Collapse") ((eq title short) "Expand") (t title))
      'action (lambda (_button)
                (when (buffer-live-p owner)
                  (with-current-buffer owner
                    (setf (alist-get id pim-info--folds nil nil #'equal) (not expanded)))
                  (pim-info--render))))
-    (when detail (insert "  " detail))
+    (when detail
+      (insert (make-string (if room (max 2 (+ 2 (- room (string-width short)))) 2) ?\s)
+              detail))
     (insert "\n")
     expanded))
 
@@ -505,13 +751,9 @@ Results are independent of point. Discard replies from an earlier check."
   "Collapse expanded file entries and show the theory headings."
   (interactive)
   (unless (memq pim-info--page '(inspect proof))
-    (user-error "Select Inspect or Proof to fold declarations"))
+    (user-error "Select Exploration or Development to fold declarations"))
   (when (pim-info--following-p) (pim-info-toggle-cursor))
   (pim-info--reset-folds pim-info--page)
-  (when (and (eq pim-info--page 'proof) pim-info--session (pim-info--source))
-    (with-current-buffer (pim-info--source)
-      (push (cons (list 'proof 'session (pim-session-buffer pim-info--session)) nil)
-            pim-info--folds)))
   (pim-info--render t))
 
 (defun pim-info-toggle-fold ()
@@ -549,32 +791,62 @@ Results are independent of point. Discard replies from an earlier check."
    ((equal (plist-get decl :kind) "formula") (propertize "read-only" 'face 'shadow))
    (t (propertize (or (plist-get decl :kind) "") 'face 'shadow))))
 
-(defun pim-info--insert-entry (theory decl &optional tcc open)
+(defun pim-info--obligation (theory id)
+  "Read a TCC body only when its row is expanded in Development."
+  (with-current-buffer (pim-info--source)
+    (pim-info--get-tccs theory)
+    (let ((items (cdr (assoc theory pim-info--tcc-cache))))
+      (cond ((eq items 'loading) "Loading obligation…")
+            ((stringp items) items)
+            (t (or (seq-find (lambda (item) (equal (plist-get item :id) id)) items)
+                   "No obligation text available."))))))
+
+(defun pim-info--origin-place (theory origin)
+  "Resolve ORIGIN in the source index, including overloaded declarations."
+  (when-let* ((index (buffer-local-value 'pim--theories (pim-info--source)))
+              (th (seq-find (lambda (entry) (equal theory (plist-get entry :id))) index)))
+    (plist-get (seq-find (lambda (decl) (equal origin (pim-info--origin-id th decl)))
+                         (plist-get th :decls))
+               :place)))
+
+(defun pim-info--insert-entry (theory decl &optional tcc open detail attempt)
   "Show one declaration or TCC. Qualify actions with its own theory."
   (let* ((source (pim-info--source))
          (file (buffer-file-name source))
+         (th (plist-get theory :id))
          (id (or (plist-get tcc :id) (plist-get decl :id) (plist-get decl :importing)))
-         (name (concat (plist-get theory :id) "#" id))
-         (origin (plist-get tcc :from-decl))
-         (place (or (plist-get decl :place)
-                    (and origin
-                         (plist-get (seq-find (lambda (d) (equal (plist-get d :id) origin))
-                                              (plist-get theory :decls)) :place)))))
-    (when (pim-info--fold (list 'decl name (plist-get decl :place)) id open
-                          (pim-info--status-label decl tcc))
+         (name (concat th "#" id))
+         (place (plist-get decl :place)))
+    (when (pim-info--fold (list 'decl name place) id open
+                          (or detail (pim-info--status-label decl tcc)))
+      (when (equal (plist-get decl :kind) "tcc")
+        (setq tcc (pim-info--obligation th id)))
       (cond
+       ((stringp tcc) (insert (propertize tcc 'face 'shadow) "\n"))
        (tcc
-        (pim-render-block (plist-get tcc :definition))
-        (when (and origin (pim-info--fold (list 'origin name)
-                                                (if open "Details" (concat "From " origin)) nil))
-          (seq-doseq (line (plist-get tcc :comment))
-            (insert (propertize (concat (string-trim line) "\n")
-                                'face 'font-lock-comment-face)))))
+        (let ((origin (plist-get tcc :from-decl)))
+          (when (and origin (not open))
+            (setq place (pim-info--origin-place th origin)))
+          (pim-render-block (plist-get tcc :definition)
+                            (list "tcc" (concat file "#" name)))
+          (when (and origin (pim-info--fold (list 'origin name)
+                                            (if open "Details" (concat "From " origin)) nil))
+            (seq-doseq (line (plist-get tcc :comment))
+              (insert (propertize (concat (string-trim line) "\n")
+                                  'face 'font-lock-comment-face))))))
        (t
-        (pim-render-block (or (pim-info--source-text source place)
-                              (plist-get decl :type) (plist-get decl :importing)))))
-      (when (or tcc (plist-get decl :provable))
-        (pim-info--button "Prove" (lambda () (pim-info--begin name source))))
+        (let ((text (pim-info--source-text source place)))
+          (pim-render-block (or text (plist-get decl :type) (plist-get decl :importing))
+                            (when text (list "source" file place))))))
+      (when (and (eq pim-info--page 'proof)
+                 (or tcc (plist-get decl :provable)
+                     (and (plist-get decl :status)
+                          (not (equal (plist-get decl :status) "read-only")))))
+        (if (pim-session-live-p attempt)
+            (pim-info--button "Resume" (lambda () (pim-info--show-attempt attempt)))
+          (pim-info--button "Prove" (lambda () (pim-info--begin name source)))
+          (when attempt
+            (pim-info--button "Script" (lambda () (pim-info--show-attempt attempt t))))))
       (when (and place (not open))
         (pim-info--button "Source" (lambda () (pim-info--jump file place))))
       (unless (bolp) (insert "\n"))
@@ -637,6 +909,101 @@ PVS numbers overloaded declarations from one, user declarations first."
                 (pim-info--insert-entry theory decl tcc)))))
         (insert "\n")))))
 
+(defun pim-info--proved-p (row)
+  (member (plist-get row :status) '("proved-complete" "proved-incomplete")))
+
+(defun pim-info--incomplete-p (rows)
+  (seq-some (lambda (row) (equal (plist-get row :status) "proved-incomplete")) rows))
+
+(defun pim-info--proof-ratio (rows)
+  (let ((done (seq-count #'pim-info--proved-p rows)) (total (length rows))
+        (incomplete (pim-info--incomplete-p rows)))
+    (propertize (format "%d/%d proved%s" done total (if incomplete "*" ""))
+                'face (cond (incomplete 'warning) ((= done total) 'success) (t 'shadow))
+                'help-echo (when incomplete "Incomplete proof chain"))))
+
+(defun pim-info--proof-label (row attempt)
+  (pcase (plist-get row :status)
+    ((guard (pim-session-live-p attempt)) (propertize "▶ active" 'face 'pim-info-label))
+    ("proved-complete" (propertize "✓ proved" 'face 'success))
+    ("proved-incomplete" (propertize "◐ proved*" 'face 'warning))
+    ("unchecked" (propertize "? unchecked" 'face 'warning))
+    ("unfinished" (propertize "◑ unfinished" 'face 'warning))
+    ("read-only" (propertize (plist-get row :kind) 'face 'shadow))
+    ("untried" (propertize "○ untried" 'face 'shadow))))
+
+(defun pim-info--attempt (name)
+  "Return a live attempt for qualified NAME, or its most recent retained proof."
+  (let ((ref (concat (buffer-file-name (pim-info--source)) "#" name)) latest)
+    (catch 'active
+      (dolist (session pim-sessions)
+        (when (and (equal ref (pim-session-reference session))
+                   (buffer-live-p (pim-session-buffer session)))
+          (cond ((pim-session-live-p session) (throw 'active session))
+                ((and (not latest) (memq (pim-session-status session) '(proved quit)))
+                 (setq latest session)))))
+      latest)))
+
+(defun pim-info--insert-status-group (theory title rows &optional read-only)
+  (let ((id (plist-get theory :id)))
+    (when (and rows
+               (pim-info--fold (list 'status id title) title (not read-only)
+                               (if read-only (number-to-string (length rows))
+                                 (pim-info--proof-ratio rows))))
+      (dolist (row rows)
+        (let* ((name (plist-get row :id))
+               (attempt (pim-info--attempt (concat id "#" name))))
+          (pim-info--insert-entry theory row nil nil
+                                  (pim-info--proof-label row attempt) attempt))))
+    (when rows (insert "\n"))))
+
+(defun pim-info--insert-theory-status (theory)
+  (let (formulas tccs assumptions)
+    (seq-doseq (row (plist-get theory :formulas))
+      (cond ((equal (plist-get row :status) "read-only") (push row assumptions))
+            ((equal (plist-get row :kind) "tcc") (push row tccs))
+            (t (push row formulas))))
+    (when (pim-info--incomplete-p (plist-get theory :formulas))
+      (insert (propertize "* Incomplete proof chain\n" 'face 'warning)))
+    (unless (or formulas tccs) (insert "No proof obligations.\n"))
+    (insert "\n")
+    (pim-info--insert-status-group theory "Formulas" (nreverse formulas))
+    (pim-info--insert-status-group theory "TCCs" (nreverse tccs))
+    (pim-info--insert-status-group theory "Axioms & assumptions" (nreverse assumptions) t)))
+
+(defun pim-info--goals (theory)
+  (seq-remove (lambda (row) (equal (plist-get row :status) "read-only"))
+              (plist-get theory :formulas)))
+
+(defun pim-info--insert-overview (at overview)
+  "Show the current theory first and leave other theories available on demand."
+  (if-let* ((current (or (seq-find (lambda (th) (equal (plist-get th :id)
+                                                        (pim-info--at-theory at)))
+                                    overview)
+                         (seq-first overview))))
+      (let* ((goals (pim-info--goals current))
+             (total (length goals))
+             (done (seq-count #'pim-info--proved-p goals)))
+        (insert (propertize (plist-get current :id) 'face 'pim-info-title) "\n")
+        (when goals
+          (insert (propertize (format "%d of %d proved" done total)
+                              'face (cond ((pim-info--incomplete-p goals) 'warning)
+                                          ((= done total) 'success) (t 'bold))))
+          (when (< done total)
+            (insert (propertize (format "  ·  %d open" (- total done)) 'face 'warning)))
+          (insert "\n"))
+        (pim-info--insert-theory-status current)
+        (when (> (length overview) 1)
+          (insert (propertize "Other theories\n" 'face 'shadow))
+          (seq-doseq (theory overview)
+            (unless (eq current theory)
+              (let ((id (plist-get theory :id)) (other (pim-info--goals theory)))
+                (when (pim-info--fold (list 'other id) id nil
+                                      (if other (pim-info--proof-ratio other) "—"))
+                  (pim-info--insert-theory-status theory)))))))
+    (insert "No theories in this file.\n")))
+
+
 (defun pim-info--location (file line column)
   (format "%s:%d:%d" (file-name-nondirectory file) line column))
 
@@ -650,19 +1017,26 @@ PVS numbers overloaded declarations from one, user declarations first."
          (def (pim-info--at-definition at)))
     (insert "\n")
     (when name
-      (insert (propertize (concat id "." name) 'face 'pim-info-label) "  "))
+      (insert (propertize (concat id ".") 'face 'pim-info-label)
+              (propertize name 'face 'pim-info-label
+                          'pim-expression (and place (list "source" (buffer-file-name source) place)))
+              "  "))
     (insert (propertize
              (pim-info--location (buffer-file-name source)
                                  (if place (aref place 0) (pim-info--at-line at))
                                  (if place (aref place 1) (pim-info--at-column at)))
              'face 'shadow) "\n")
-    (when-let* ((target (plist-get def :declname))
+    (when (and (pim-info--selecting-source-p) pim-info--type-label)
+      (insert pim-info--type-label "\n"))
+    (when-let* (((not (pim-info--selecting-source-p)))
+                (target (plist-get def :declname))
                 (path (plist-get def :filename))
                 (span (plist-get def :place)))
       (unless (and (equal target name) (equal id (plist-get def :theoryid))
                    (equal place span))
         (insert-text-button
-         (format "↗ %s.%s  %s" (plist-get def :theoryid) target
+         (format "↗ %s.%s  %s" (plist-get def :theoryid)
+                 (propertize target 'pim-expression (list "source" path span))
                  (pim-info--location path (aref span 0) (aref span 1)))
          'follow-link t 'help-echo (or (plist-get def :decl-ppstring) "Go to definition")
          'action (lambda (_) (pim-info--jump path span)))
@@ -677,107 +1051,191 @@ PVS numbers overloaded declarations from one, user declarations first."
   (if-let* ((at pim-info--context)
             (source (pim-info--source))
             ((eq source (pim-info--at-source at))))
-      (let ((status (pim-info--at-status at)))
-        (if (and (not status) (not formulas-only) pim-info-cursor)
-            (pim-info--insert-at-point at)
-          (pim-info--heading
-           (concat (buffer-name source) (cond (status "")
-                                              (formulas-only " · Formulas")
-                                              (t " · Declarations"))))
-          (cond ((not status) (pim-info--insert-outline formulas-only))
-                ((equal status (cdr (buffer-local-value 'pim--check-error source)))
-                 (pim-info--insert-diagnostic status))
-                (t (insert status "\n")))))
+      (let ((status (pim-info--at-status at))
+            (overview (and formulas-only (buffer-local-value 'pim-info--overview source))))
+        (cond
+         (status
+          (pim-info--heading (buffer-name source))
+          (if (equal status (cdr (buffer-local-value 'pim--check-error source)))
+              (pim-info--insert-diagnostic status)
+            (insert status "\n")))
+         ((and (not formulas-only) pim-info-cursor) (pim-info--insert-at-point at))
+         ((vectorp overview) (pim-info--insert-overview at overview))
+         ((stringp overview) (pim-info--insert-diagnostic overview))
+         (overview (insert "Reading proof status…\n"))
+         (t
+          ;; Older servers can still provide their typecheck-time outline.
+          (pim-info--heading (concat (buffer-name source)
+                                     (if formulas-only " · Formulas" " · Declarations")))
+          (pim-info--insert-outline formulas-only))))
     (insert "\nVisit a saved .pvs file to see its declarations.\n")))
 
 
-(defun pim-info--insert-inspect ()
+(defun pim-info--cursor-button ()
   (pim-info--button (if pim-info-cursor "Cursor ✓" "Cursor")
-                    #'pim-info-toggle-cursor pim-info-cursor)
+                    #'pim-info-toggle-cursor pim-info-cursor))
+
+(defun pim-info--insert-inspect ()
+  (pim-info--cursor-button)
   (pim-info--button "Typecheck" #'pim-info-typecheck)
-  (if pim-info-cursor
-      (pim-info--button "Prove" #'pim-info-prove)
-    (pim-info--button "Fold all" #'pim-info-fold-file))
+  (unless pim-info-cursor (pim-info--button "Fold all" #'pim-info-fold-file))
   (insert "\n")
   (pim-info--insert-file nil))
 
-(defun pim-info--insert-proof ()
-  (pim-info--button "Prove…" (lambda () (pim-info-prove t)))
-  (when pim-sessions (pim-info--button "Switch…" #'pim-info-switch-proof))
-  (pim-info--button "Fold all" #'pim-info-fold-file)
-  (insert "\n")
-  (when (and pim-info--session (buffer-live-p (pim-session-buffer pim-info--session))
-             (pim-info--fold (list 'session (pim-session-buffer pim-info--session))
-                             (format "Proof · %s" (or (pim-session-id pim-info--session)
-                                                      "starting"))
-                             (not (eq (pim-session-status pim-info--session) 'quit))))
-    (dolist (item pim-info--actions)
-      (let ((label (car item)))
-        (when (equal label "Hidden") (insert "\n"))
-        (pim-info--button label (lambda () (pim-info--action label)))))
+(defvar pim-panel-mode-map)
+(defvar pim-info--input-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map pim-proof-input-map)
+    (define-key map (kbd "C-c C-z") #'pim-info-return)
+    (define-key map (kbd "C-c b") #'pim-info-switch-proof)
+    map))
+
+(defun pim-info--recent-attempt ()
+  "Find a retained script in the current theory."
+  (when-let* ((source (pim-info--source))
+              (theory (and pim-info--context (pim-info--at-theory pim-info--context)))
+              (prefix (concat (buffer-file-name source) "#" theory "#")))
+    (seq-find (lambda (session)
+                (and (memq (pim-session-status session) '(proved quit))
+                     (buffer-live-p (pim-session-buffer session))
+                     (string-prefix-p prefix (pim-session-reference session))))
+              pim-sessions)))
+
+(defun pim-info--insert-proof (offset)
+  (let* ((session pim-info--session)
+         (owner (and session (pim-session-buffer session)))
+         (live (and (buffer-live-p owner) (pim-session-live-p session)))
+         (active (and live (eq (pim-session-status session) 'active))))
+    (if (buffer-live-p owner)
+        (pim-info--button "Status" #'pim-info-status)
+      (pim-info--button "Refresh" #'pim-info-status))
+    (pim-info--cursor-button)
+    (pim-info--button "Prove…" (lambda () (pim-info-prove t)))
+    (when pim-sessions (pim-info--button "Switch…" #'pim-info-switch-proof))
+    (cond
+     (active
+      (pim-info--button "Undo" (lambda () (pim-info--action "Undo")))
+      (pim-info--button "End" (lambda () (pim-info--action "End"))))
+     ((and live (eq (pim-session-status session) 'running))
+      (pim-info--button "Interrupt" (lambda () (pim-info--action "Interrupt"))))
+     ((not (buffer-live-p owner))
+      (when-let ((attempt (pim-info--recent-attempt)))
+        (pim-info--button "Script" (lambda () (pim-info--show-attempt attempt t))))))
     (insert "\n\n")
-    (insert-buffer-substring (pim-session-buffer pim-info--session)))
-  (pim-info--insert-file t))
+    (if (not (buffer-live-p owner))
+        (pim-info--insert-file t)
+      (let ((input (buffer-local-value 'pim-proof--input-start owner)))
+        (insert-buffer-substring owner nil (and input (- input (length pim-proof--prompt)))))
+      (when active (pim-proof--start-input session pim-info--input-map offset)))))
+
+(defun pim-info--toggle-auto-check ()
+  (setq pim-info-auto-check (not pim-info-auto-check))
+  (pim-info--update t)
+  (pim-info--render))
+
+(defvar pim-info--full-log nil)
+
+(defun pim-info--insert-settings ()
+  (pim-info--cursor-button)
+  (pim-info--button (if pim-info-auto-check "Auto-check ✓" "Auto-check")
+                    #'pim-info--toggle-auto-check pim-info-auto-check)
+  (pim-info--button "Customize…" (lambda () (customize-group 'pim)))
+  (insert "\n")
+  (pim-info--heading "Connection")
+  (insert (or pim-info--connection "Starting…") "\n")
+  (pim-info--button "Restart listener" #'pim-restart)
+  (insert "\n")
+  (pim-info--heading "Messages")
+  (pim-info--button (if pim-info--full-log "Recent only" "Full log")
+                    (lambda ()
+                      (setq pim-info--full-log (not pim-info--full-log))
+                      (pim-info--render)))
+  (insert "\n")
+  (if-let ((log (get-buffer "*PIM log*")))
+      (insert-buffer-substring
+       log (unless pim-info--full-log
+             (with-current-buffer log
+               (save-excursion (goto-char (point-max)) (forward-line -4) (point)))))
+    (insert "No messages yet.\n"))
+  (pim-info--heading "Requests")
+  (pim-info--button "Run method…" #'pim-info-request)
+  (insert "\n\n" (or pim-info--request-result
+                      "Choose a method and enter a JSON array of arguments.\n")))
+
+(defun pim-info--insert-tabs (window)
+  ;; Wrap between whole labels and leave the two reserved pages empty.
+  (cl-loop for (page . label) in pim-info--pages for i from 1
+           do (let ((target page) (title (format "%d %s" i label)))
+                (unless (bolp)
+                  (insert (if (and window
+                                   (> (+ (current-column) 1 (string-width title))
+                                      (window-body-width window)))
+                              "\n" " ")))
+                (insert-text-button title 'follow-link t
+                                    'face (if (eq page pim-info--page)
+                                              'pim-info-selected 'pim-info-action)
+                                    'action (lambda (_) (pim-info-page target)))))
+  (insert "\n\n"))
 
 (defun pim-info--render (&optional reset)
+  ;; A late obligation or proof-context reply must not erase an active region.
+  (if (and (not reset) pim-info--region (eq (car pim-info--region) (get-buffer pim-info--name))
+           (pim-info--region-valid-p pim-info--region))
+      (setq pim-info--pending-render t)
+    (when (and pim-info--region (eq (car pim-info--region) (get-buffer pim-info--name)))
+      (pim-info--clear-region))
+    (setq pim-info--pending-render nil)
+    (pim-info--redraw reset)))
+
+(defun pim-info--redraw (reset)
   (when-let ((buf (and pim-mode (get-buffer pim-info--name))))
     (with-current-buffer buf
       (let* ((inhibit-read-only t)
+             (deactivate-mark nil)
              (window (pim-info--window))
              (start (and window (window-start window)))
-             (pos (if window (window-point window) (point))))
+             (pos (if window (window-point window) (point)))
+             (offset (pim-proof--reset-input pim-panel-mode-map)))
         (erase-buffer)
-        (insert (propertize "PVS " 'face 'pim-info-title)
-                (propertize (or pim-info--connection "Starting…") 'face 'shadow) "\n\n")
-        (cl-loop for (page . label) in pim-info--pages for i from 1
-                 do (let ((target page))
-                      (pim-info--button (format "%d %s" i label)
-                                        (lambda () (pim-info-page target))
-                                        (eq page pim-info--page))))
-        (insert "\n\n")
+        (pim-info--insert-tabs window)
+        (when (and (not pim--methods) (memq pim-info--page '(inspect proof)))
+          (insert (propertize (or pim-info--connection "Starting…") 'face 'shadow) "\n\n"))
         (pcase pim-info--page
           ('inspect (pim-info--insert-inspect))
-          ('proof (pim-info--insert-proof))
-          ('messages
-           (if-let ((log (get-buffer "*PIM log*")))
-               (insert-buffer-substring log)
-             (insert "No messages yet.\n")))
-          ('requests
-           (pim-info--button "Run method…" #'pim-info-request)
-           (pim-info--button "Restart listener" #'pim-restart)
-           (insert "\n\n" (or pim-info--request-result
-                                "Choose a method and enter a JSON array of arguments.\n"))))
-        (goto-char (cond ((eq pim-info--page 'messages) (point-max))
+          ('proof (pim-info--insert-proof (unless reset offset)))
+          ('settings (pim-info--insert-settings)))
+        (goto-char (cond (pim-proof--input-start (point))
                          (reset (point-min))
                          (t (min pos (point-max)))))
         (when window
           (set-window-point window (point))
-          (unless (eq pim-info--page 'messages)
-            (set-window-start window (if reset (point-min) (min start (point-max))) t)))
-        (set-buffer-modified-p nil)))))
+          (set-window-start window (if reset (point-min) (min start (point-max))) t))
+        (set-buffer-modified-p nil)
+        (when (and pim-info--type-label (not (eq pim-info--page 'inspect)))
+          (pim-info--display-type))))))
 
 (defun pim-info-page (page)
+  (pim-info--clear-region)
   (let ((old pim-info--page))
     (setq pim-info--page page)
-    (when (and (not (eq page old)) (memq page '(inspect proof)))
-      (pim-info--update t)))
+    (when (and (not (eq page 'proof)) pim-info--session
+               (memq (pim-session-status pim-info--session) '(proved quit)))
+      (setq pim-info--session nil))
+    (cond ((pim-info--status-page-p)
+           (when-let ((source (pim-info--source)))
+             (with-current-buffer source (setq pim-info--overview nil)))
+           (pim-info--update t))
+          ((and (not (eq page old)) (memq page '(inspect proof))) (pim-info--update t))))
   (pim-info--render t))
 
 (defun pim-info--enter ()
   (interactive)
   (cond ((button-at (point)) (push-button))
-        ((eq pim-info--page 'proof) (pim-info--action "Rule"))
+        (pim-proof--input-start (pim-proof-submit))
         (t (forward-button 1 t t))))
 
 (defvar pim-panel-mode-map
   (let ((map (make-sparse-keymap)))
-    (cl-loop for (page . _) in pim-info--pages for i from 1
-             do (let ((target page))
-                  (define-key map (number-to-string i)
-                              (lambda () (interactive) (pim-info-page target)))))
-    (dolist (item pim-info--actions)
-      (let ((label (car item)))
-        (define-key map (kbd (cadr item)) (lambda () (interactive) (pim-info--action label)))))
     (define-key map (kbd "RET") #'pim-info--enter)
     (define-key map (kbd "TAB") #'forward-button)
     (define-key map (kbd "<backtab>") #'backward-button)
@@ -792,6 +1250,20 @@ PVS numbers overloaded declarations from one, user declarations first."
     (define-key map "?" #'describe-mode)
     map))
 
+;; Defvar preserves both maps on reload, including in a live Rule? prompt.
+(cl-loop for (page . _) in pim-info--pages for i from 1
+         do (let* ((target page)
+                   (command (lambda () (interactive) (pim-info-page target))))
+              (define-key pim-panel-mode-map (number-to-string i) command)
+              (define-key pim-info--input-map (kbd (format "C-c %d" i)) command)))
+
+;; Refresh these bindings when reloading an already-open PIM panel.
+(dolist (item pim-info--actions)
+  (let ((label (car item)))
+    (define-key pim-panel-mode-map (kbd (cadr item))
+                (lambda () (interactive) (pim-info--action label)))))
+(define-key pim-panel-mode-map (kbd "C-c C-l") (lookup-key pim-panel-mode-map "l"))
+
 (define-derived-mode pim-panel-mode special-mode "PIM panel"
   "Follow a PVS source and interact with its proofs.
 \\{pim-panel-mode-map}"
@@ -799,18 +1271,35 @@ PVS numbers overloaded declarations from one, user declarations first."
   (setq-local truncate-partial-width-windows nil)
   (setq-local truncate-lines nil)
   (setq-local word-wrap t)
-  (setq-local mode-line-format '("  PIM   q source   ? help   c Cursor   f fold   p prove   a request")))
+  (setq-local mode-line-format
+              '("  PIM  " (pim-proof--input-start
+                           "RET send   M-p recall   C-c C-s sequent   C-c C-z source"
+                           "q source   ? help   c Cursor   f fold   p prove   a request"))))
 
 (defun pim-info--connection-changed (rpc reason)
+  (pim-info--clear-region)
+  (when-let ((source (pim-info--source)))
+    (with-current-buffer source (setq pim-info--overview nil)))
   (setq pim-info--connection
         (if reason (concat reason " · M-x pim-restart")
           (format "%s  ·  %d methods" (pim-rpc-url rpc) (length pim--methods))))
   (setq pim-info--context nil)
+  ;; Redraw pre-existing buffers with the reloaded client and refresh the
+  ;; tree now that method discovery has completed.
+  (unless reason
+    (dolist (session pim-sessions)
+      (when (and (eq rpc (pim-session-control session))
+                 (buffer-live-p (pim-session-buffer session)))
+        (when (memq (pim-session-status session) '(proved quit))
+          (with-current-buffer (pim-session-buffer session)
+            (pim-proof--fetch-script)))
+        (pim-proof--render session)
+        (pim-proof--refresh-context session))))
   (pim-info--render)
   (when (and pim-mode (not reason)) (pim-info--update t)))
 
 (defun pim-info--logged ()
-  (when (eq pim-info--page 'messages) (pim-info--render)))
+  (when (eq pim-info--page 'settings) (pim-info--render)))
 
 (defconst pim-info--hooks
   '((post-command-hook . pim-info--track)
@@ -820,6 +1309,7 @@ PVS numbers overloaded declarations from one, user declarations first."
     (pim-connection-hook . pim-info--connection-changed)
     (pim-log-hook . pim-info--logged)
     (pim-typecheck-hook . pim-info--checked)
+    (pim-proof-finished-hook . pim-info--session-finished)
     (pim-proof-update-hook . pim-info--session-update)))
 
 (defun pim-info--start ()
@@ -831,6 +1321,8 @@ PVS numbers overloaded declarations from one, user declarations first."
   (dolist (entry pim-info--hooks) (add-hook (car entry) (cdr entry))))
 
 (defun pim-info--detach ()
+  (pim-info--clear-region)
+  (setq pim-info--pending-render nil)
   (dolist (entry pim-info--hooks) (remove-hook (car entry) (cdr entry)))
   (when (timerp pim-info--timer) (cancel-timer pim-info--timer))
   (setq pim-info--timer nil))

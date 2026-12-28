@@ -36,11 +36,14 @@ Use the host's font-lock rules without running any PVS file or mode hooks."
     (font-lock-ensure)
     (buffer-string)))
 
-(defun pim-render-block (text)
-  "Insert PVS TEXT with an indent for wrapped continuations in a narrow pane."
+(defun pim-render-block (text &optional origin)
+  "Render PVS TEXT with optional ORIGIN for selection queries.
+ORIGIN holds the kind, reference and optional source span.  Only the
+actual PVS characters carry it, excluding display padding and controls."
   (unless (string-empty-p (or text ""))
     (let ((start (point)))
       (insert (pim-render-pvs (string-trim-right text)) "\n")
+      (when origin (put-text-property start (1- (point)) 'pim-expression origin))
       (add-text-properties start (point) '(line-prefix "  " wrap-prefix "    ")))))
 
 (provide 'pim-render)

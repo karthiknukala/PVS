@@ -281,6 +281,17 @@
       "anyOf": [{"type": "array", "items": {"$ref": "#/$defs/Name"}}, {"type": "null"}],
       "description": "Occurrence information in server order. Locally bound variables can have no declaration file."
     },
+    "ExpressionType": {
+      "description": "The smallest checked expression or defining identifier covering the selection. Null when no typed term covers it, including a selection across declarations.",
+      "type": ["object", "null"],
+      "properties": {
+        "expression": {"type": "string", "description": "PVS rendering of the matched term. Its layout can differ from the selected text."},
+        "type": {"type": "string", "description": "Static type on the checked PVS object, including resolved overloads and local binders. Additional subtype judgements are not enumerated."},
+        "place": {"$ref": "#/$defs/Span", "description": "Full range of that term in the same coordinate system as the input range."}
+      },
+      "required": ["expression", "type", "place"],
+      "additionalProperties": false
+    },
     "Term": {
       "anyOf": [
         {"$ref": "#/$defs/DeclarationInfo"},
@@ -389,6 +400,59 @@
       "required": ["antecedents", "succedents", "hidden-antecedents", "hidden-succedents", "info"],
       "additionalProperties": false,
       "description": "Visible and hidden sides of a goal. Empty formula lists may be null."
+    },
+    "FormulaStatus": {
+      "type": "object",
+      "description": "A formula declaration in the checked theory, including generated obligations and read-only declarations.",
+      "properties": {
+        "id": {"type": "string", "description": "Declaration identifier within this theory."},
+        "place": {"anyOf": [{"$ref": "#/$defs/Span"}, {"type": "null"}], "description": "Source span, or null for a generated declaration without source text."},
+        "kind": {"enum": ["formula", "tcc", "axiom", "assumption"], "description": "Declaration role. A TCC is a generated type-correctness condition."},
+        "status": {
+          "enum": ["untried", "unfinished", "unchecked", "proved-complete", "proved-incomplete", "read-only"],
+          "description": "Current PVS proof status. Count both proved states as proved. An incomplete proof chain still has outstanding or cyclic dependencies. Unchecked proofs need validation. Exclude read-only declarations from proof totals."
+        }
+      },
+      "required": ["id", "place", "kind", "status"],
+      "additionalProperties": false
+    },
+    "ProofOverview": {
+      "type": "array",
+      "description": "One snapshot of all checked theories in a PVS file. This describes the current image, independent of whether a script has been saved.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "string", "description": "Theory identifier in the requested file."},
+          "place": {"anyOf": [{"$ref": "#/$defs/Span"}, {"type": "null"}], "description": "Theory span including the header and END, or null when no source span is available."},
+          "formulas": {"type": "array", "items": {"$ref": "#/$defs/FormulaStatus"}, "description": "All formula declarations in declaration order. An empty theory has an empty array."}
+        },
+        "required": ["id", "place", "formulas"],
+        "additionalProperties": false
+      }
+    },
+    "ProofNode": {
+      "type": "object",
+      "description": "One location in a waiting proof. Identifiers are local to this snapshot and may be reused after undo.",
+      "properties": {
+        "unique-ps-id": {"type": "string", "description": "Native node id, usable as node-id while the worker stays at this step."},
+        "label": {"type": "string", "description": "Goal label, shared by consecutive rules on a branch."},
+        "status": {"enum": ["current", "ancestor", "open", "postponed", "proved"], "description": "Role in this tree, independent of the worker's lifecycle."},
+        "rule": {"type": "string", "description": "PVS rendering of the applied rule, when available."}
+      },
+      "required": ["unique-ps-id", "label", "status"],
+      "additionalProperties": false
+    },
+    "ProofContext": {
+      "type": "object",
+      "description": "Read-only snapshot of one waiting proof. Empty collections are arrays. No sequents are printed unless requested.",
+      "properties": {
+        "current": {"$ref": "#/$defs/ProofNode", "description": "The active goal awaiting a command."},
+        "ancestors": {"type": "array", "items": {"$ref": "#/$defs/ProofNode"}, "description": "Rule-bearing ancestors in order from root to parent."},
+        "siblings": {"type": "array", "items": {"$ref": "#/$defs/ProofNode"}, "description": "Other branches at the nearest fork, grouped by open, postponed and proved, excluding the path to the current goal."},
+        "sequent": {"$ref": "#/$defs/Sequent", "description": "Present only when node-id selects one of the nodes in this response."}
+      },
+      "required": ["current", "ancestors", "siblings"],
+      "additionalProperties": false
     },
     "ProofState": {
       "type": "object",
@@ -1926,6 +1990,75 @@
         }
       },
       "examples": [{"jsonrpc": "2.0", "id": 1, "method": "explain-tcc", "params": ["alpha-0"]}],
+      "required": ["params"]
+    },
+    "expression-type": {
+      "title": "expression-type",
+      "description": "Inspect a half-open selection in previously typechecked source, a generated TCC, or a formula in a waiting or retained proof tree. Uses typed terms without submitting a proof command or evaluating the selection. A stale proof node or changed formula produces an error.",
+      "x-group": "Source inspection",
+      "x-source": "patch",
+      "allOf": [{"$ref": "#/$defs/RequestEnvelope"}],
+      "properties": {
+        "method": {"const": "expression-type"},
+        "params": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 6,
+          "items": false,
+          "if": {"prefixItems": [{"enum": ["sequent", "hidden"]}]},
+          "then": {"minItems": 6},
+          "else": {"maxItems": 3},
+          "prefixItems": [
+            {
+              "enum": ["source", "tcc", "sequent", "hidden"],
+              "title": "kind",
+              "description": "Select source, a show-tccs definition, or a visible (sequent) or hidden proof formula."
+            },
+            {
+              "type": "string", "minLength": 1,
+              "title": "reference",
+              "description": "Checked file path for source, file#theory#obligation for tcc, or the native proof session id for sequent and hidden."
+            },
+            {
+              "$ref": "#/$defs/Span",
+              "title": "place",
+              "description": "Nonempty, forward range with exclusive end. Count from [1,0] in the file, the TCC definition string, or the exact formula string including its indentation. Exclude UI labels."
+            },
+            {
+              "type": "string", "minLength": 1,
+              "title": "node-id",
+              "description": "Proof only. The unique-ps-id of the displayed node in this attempt. An undo may remove a node or reuse its id."
+            },
+            {
+              "type": "integer", "not": {"const": 0},
+              "title": "formula-number",
+              "description": "Proof only. First entry of labels. Count from -1 for antecedents and 1 for succedents, separately for visible and hidden formulas."
+            },
+            {
+              "type": "string",
+              "title": "rendered",
+              "description": "Proof only. Copy the entire formula field verbatim so a stale selection cannot be looked up in a different formula."
+            }
+          ]
+        }
+      },
+      "$defs": {
+        "result": {"$ref": "#/$defs/ExpressionType"},
+        "reply": {
+          "oneOf": [
+            {"$ref": "#/$defs/Error"},
+            {
+              "allOf": [{"$ref": "#/$defs/ResponseEnvelope"}],
+              "properties": {"result": {"$ref": "#/$defs/ExpressionType"}}
+            }
+          ]
+        }
+      },
+      "examples": [
+        {"jsonrpc": "2.0", "id": 1, "method": "expression-type", "params": ["source", "test.pvs", [4, 32, 4, 41]]},
+        {"jsonrpc": "2.0", "id": 2, "method": "expression-type", "params": ["tcc", "test.pvs#sample#half_TCC1", [1, 18, 1, 19]]},
+        {"jsonrpc": "2.0", "id": 3, "method": "expression-type", "params": ["sequent", "alpha-0", [1, 0, 1, 3], "alpha-1", 1, "x!1 = x!1"]}
+      ],
       "required": ["params"]
     },
     "find-declaration": {
@@ -4141,6 +4274,49 @@
       "examples": [{"jsonrpc": "2.0", "id": 1, "method": "proof-command", "params": ["alpha-0", "(postpone)"]}],
       "required": ["params"]
     },
+    "proof-context": {
+      "title": "proof-context",
+      "description": "Describe the active branch and nearest siblings of a waiting proof. Pass a node-id to include its sequent. Unknown nodes and unavailable workers return an error.",
+      "x-group": "Interactive proof sessions",
+      "x-source": "patch",
+      "allOf": [{"$ref": "#/$defs/RequestEnvelope"}],
+      "properties": {
+        "method": {"const": "proof-context"},
+        "params": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "items": false,
+          "prefixItems": [
+            {
+              "$ref": "#/$defs/SessionId",
+              "title": "proof-id",
+              "description": "Use the exact id of the session handling this operation."
+            },
+            {
+              "type": "string",
+              "title": "node-id",
+              "description": "Optional unique-ps-id from the current snapshot. After any step obtain a fresh snapshot before selecting a node."
+            }
+          ]
+        }
+      },
+      "$defs": {
+        "result": {"$ref": "#/$defs/ProofContext"},
+        "reply": {
+          "oneOf": [
+            {"$ref": "#/$defs/Error"},
+            {
+              "allOf": [{"$ref": "#/$defs/ResponseEnvelope"}],
+              "properties": {"result": {"$ref": "#/$defs/ProofContext"}}
+            }
+          ]
+        }
+      },
+      "examples": [{"jsonrpc": "2.0", "id": 1, "method": "proof-context", "params": ["alpha-0"]},
+                   {"jsonrpc": "2.0", "id": 2, "method": "proof-context", "params": ["alpha-0", "alpha.2-0"]}],
+      "required": ["params"]
+    },
     "proof-help": {
       "title": "proof-help",
       "description": "Return prover documentation for the given rule or strategy name.",
@@ -4177,6 +4353,44 @@
         }
       },
       "examples": [{"jsonrpc": "2.0", "id": 1, "method": "proof-help", "params": ["grind"]}],
+      "required": ["params"]
+    },
+    "proof-overview": {
+      "title": "proof-overview",
+      "description": "Read structured proof status for the theories in a checked file. No typecheck, prover step or save is performed. A missing or unchecked file produces an error.",
+      "x-group": "Proof status",
+      "x-source": "patch",
+      "allOf": [{"$ref": "#/$defs/RequestEnvelope"}],
+      "properties": {
+        "method": {"const": "proof-overview"},
+        "params": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": false,
+          "prefixItems": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "title": "file",
+              "description": "PVS source path previously passed to typecheck. Absolute paths disambiguate workspaces."
+            }
+          ]
+        }
+      },
+      "$defs": {
+        "result": {"$ref": "#/$defs/ProofOverview"},
+        "reply": {
+          "oneOf": [
+            {"$ref": "#/$defs/Error"},
+            {
+              "allOf": [{"$ref": "#/$defs/ResponseEnvelope"}],
+              "properties": {"result": {"$ref": "#/$defs/ProofOverview"}}
+            }
+          ]
+        }
+      },
+      "examples": [{"jsonrpc": "2.0", "id": 1, "method": "proof-overview", "params": ["test.pvs"]}],
       "required": ["params"]
     },
     "proof-script": {
@@ -7489,7 +7703,7 @@
     },
     "show-current-proof": {
       "title": "show-current-proof",
-      "description": "Render the partial proof tree as an editable proof script.",
+      "description": "Render the partial or completed Lisp proof script for this exact attempt in the report's first document. Accepts a waiting worker or a retained finished tree on the same server. Unfinished branches use (POSTPONE). A busy or unknown session, or an unavailable final tree, returns an error. This query does not save or install a proof.",
       "x-group": "Interactive proof sessions",
       "x-source": "patch",
       "allOf": [{"$ref": "#/$defs/RequestEnvelope"}],
@@ -7504,7 +7718,7 @@
             {
               "$ref": "#/$defs/SessionId",
               "title": "proof-id",
-              "description": "Use the exact id of the session handling this operation."
+              "description": "Native proof id returned by prove-formula for this attempt, including after completion or quit."
             }
           ]
         }
@@ -9627,6 +9841,7 @@
         {"$ref": "#/$defs/enable-oracle"},
         {"$ref": "#/$defs/expand-strategy-steps"},
         {"$ref": "#/$defs/explain-tcc"},
+        {"$ref": "#/$defs/expression-type"},
         {"$ref": "#/$defs/find-declaration"},
         {"$ref": "#/$defs/find-pvs-file"},
         {"$ref": "#/$defs/find-theory"},
@@ -9688,7 +9903,9 @@
         {"$ref": "#/$defs/prettyprint-region"},
         {"$ref": "#/$defs/prettyprint-theory"},
         {"$ref": "#/$defs/proof-command"},
+        {"$ref": "#/$defs/proof-context"},
         {"$ref": "#/$defs/proof-help"},
+        {"$ref": "#/$defs/proof-overview"},
         {"$ref": "#/$defs/proof-script"},
         {"$ref": "#/$defs/proof-status"},
         {"$ref": "#/$defs/proofs-change-description"},
@@ -10093,6 +10310,12 @@
         },
         {
           "properties": {
+            "request": {"$ref": "#/$defs/expression-type"},
+            "response": {"$ref": "#/$defs/expression-type/$defs/reply"}
+          }
+        },
+        {
+          "properties": {
             "request": {"$ref": "#/$defs/find-declaration"},
             "response": {"$ref": "#/$defs/find-declaration/$defs/reply"}
           }
@@ -10433,7 +10656,19 @@
           }
         },
         {
+          "properties": {
+            "request": {"$ref": "#/$defs/proof-context"},
+            "response": {"$ref": "#/$defs/proof-context/$defs/reply"}
+          }
+        },
+        {
           "properties": {"request": {"$ref": "#/$defs/proof-help"}, "response": {"$ref": "#/$defs/proof-help/$defs/reply"}}
+        },
+        {
+          "properties": {
+            "request": {"$ref": "#/$defs/proof-overview"},
+            "response": {"$ref": "#/$defs/proof-overview/$defs/reply"}
+          }
         },
         {
           "properties": {

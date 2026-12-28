@@ -118,14 +118,17 @@
       (error "No waiting proof session ~s" proof-id))
     (first entry)))
 
-(defmacro pim-with-proof (proof-id &body body)
-  `(let* ((pvs::*ps* (pim-proof-state ,proof-id))
+(defmacro pim-with-proof-state (state &body body)
+  `(let* ((pvs::*ps* ,state)
           (pvs::*in-checker* t)
           (pvs::*current-context* (pvs::context pvs::*ps*))
           (pvs::*top-proofstate*
             (loop for node = pvs::*ps* then (pvs:parent-proofstate node)
                   unless (pvs:parent-proofstate node) return node)))
      ,@body))
+
+(defmacro pim-with-proof (proof-id &body body)
+  `(pim-with-proof-state (pim-proof-state ,proof-id) ,@body))
 
 (defun pim-check-keyword (value choices)
   (or (find value choices :test #'string-equal)
@@ -760,6 +763,36 @@
   (pim-reporting
     (pvs::status-importbychain theory brief)))
 
+(defun pim-formula-status (decl)
+  ;; Keep the same eligibility and proof-chain semantics as the PVS summary.
+  ;; Non-provable declarations are useful context but do not count as goals.
+  (let ((kind (cond ((pvs::tcc-decl? decl) "tcc")
+                    ((pvs::axiom? decl) "axiom")
+                    ((pvs::assumption? decl) "assumption")
+                    (t "formula"))))
+    (obj `(("id" . ,(string (pvs:id decl)))
+           ("place" . ,(pvs:place decl))
+           ("kind" . ,kind)
+           ("status" . ,(if (pvs::provable-formula? decl)
+                            (string-downcase (pvs::proof-status-symbol decl))
+                            "read-only"))))))
+
+(defrequest proof-overview (file)
+  "List the checked theories of FILE, their source spans, and the current
+status of every formula and TCC. Does not typecheck, run or save proofs."
+  (pvs::with-pvs-file (name) file
+    (let ((theories (pvs::get-theories name)))
+      (unless (and theories (every #'pvs::typechecked? theories))
+        (error "Typecheck ~a before requesting proof status" file))
+      (map 'vector
+           (lambda (theory)
+             (let ((formulas (remove-if-not #'pvs::formula-decl? (pvs:all-decls theory))))
+               (obj `(("id" . ,(string (pvs:id theory)))
+                      ("place" . ,(pvs:place theory))
+                      ("formulas" . ,(map 'vector #'pim-formula-status formulas))))))
+           theories))))
+
+
 (defrequest status-proof-theory (theory &optional unproved tccs-only)
   "Summarize proof status for a theory. Filter by unproved formulas or TCCs."
   (pim-reporting
@@ -1062,6 +1095,47 @@
   (pim-with-proof proof-id
     (pvs2json-ps pvs::*ps* nil proof-id "waiting")))
 
+(defrequest proof-context (proof-id &optional node-id)
+  "Describe the active branch and nearest siblings of a waiting proof.
+Optionally include the sequent of one node in this snapshot."
+  (pim-with-proof proof-id
+    (let ((*package* (find-package :pvs))
+          (*print-pretty* nil)
+          (selected nil)
+          (ancestors nil)
+          (siblings nil))
+      (labels ((node (ps status)
+                 (let ((id (pvs:unique-ps-id ps))
+                       (rule (pvs:wish-current-rule ps)))
+                   (when (equal id node-id) (setq selected ps))
+                   (obj `(("unique-ps-id" . ,id)
+                          ("label" . ,(pvs:label ps))
+                          ("status" . ,status)
+                          ,@(when rule `(("rule" . ,(prin1-to-string rule))))))))
+               (peers (states status)
+                 (loop for ps in states collect (node ps status))))
+        ;; A unary step below a split should not hide the other branches.
+        ;; Use the same three queues as PVS's siblings command.
+        (loop for parent = (pvs:parent-proofstate pvs::*ps*)
+                then (pvs:parent-proofstate parent)
+              while parent do
+                (when (pvs:wish-current-rule parent)
+                  (push (node parent "ancestor") ancestors))
+                (unless siblings
+                  (setq siblings
+                        (append (peers (pvs::remaining-subgoals parent) "open")
+                                (peers (pvs::pending-subgoals parent) "postponed")
+                                (peers (pvs::done-subgoals parent) "proved")))))
+        (let ((current (node pvs::*ps* "current")))
+          (when (and node-id (not selected))
+            (error "Node ~s is no longer in this proof context" node-id))
+          (obj `(("current" . ,current)
+                 ("ancestors" . ,(coerce ancestors 'vector))
+                 ("siblings" . ,(coerce siblings 'vector))
+                 ,@(when selected
+                     `(("sequent" . ,(pvs2json-seq (pvs:current-goal selected)
+                                                   (pvs:parent-proofstate selected))))))))))))
+
 (defrequest ancestry (proof-id)
   "Print the current sequent and its ancestors."
   (pim-reporting
@@ -1074,10 +1148,138 @@
     (pim-with-proof proof-id
       (pvs::call-siblings))))
 
+(defun pim-script-state (proof-id)
+  ;; PROVER-STEP removes the worker on completion, retaining its final
+  ;; proofstate on the session symbol. The formula's default proof may be
+  ;; a different attempt. Never fall back to that proof or to *last-proof*.
+  (let ((done (assoc proof-id pvs::*done-sessions* :test #'string=)))
+    (if (null done)
+        (pim-proof-state proof-id)
+        (let* ((id (find-symbol (string (car done)) :pvs))
+               (root (and id (get id :previous-proofstate))))
+          (unless (typep root 'pvs:top-proofstate)
+            (error "No retained proof tree for session ~s" proof-id))
+          (case (pvs:status-flag root)
+            (pvs::! root)
+            ;; FINISH-PROOFSTATE marks the root QUIT. Collect the partial
+            ;; justification from a shallow copy with an open root, leaving
+            ;; the worker's final state and saved proofs untouched.
+            (pvs::quit (pvs::copy root :status-flag 'pvs::?))
+            (otherwise (error "Unavailable proof tree for session ~s" proof-id)))))))
+
+;;; Ranges in checked source and in the exact strings returned by PVS.
+;;; Keep the lexical environment (including implicit conversions, local
+;;; variables and proof Skolems) by using the original typed objects.
+
+(defun pim-covers-range-p (span range)
+  (and span
+       (or (< (aref span 0) (first range))
+           (and (= (aref span 0) (first range)) (<= (aref span 1) (second range))))
+       (or (> (aref span 2) (third range))
+           (and (= (aref span 2) (third range)) (>= (aref span 3) (fourth range))))))
+
+(defun pim-expression-info (term span range)
+  (when (pim-covers-range-p span range)
+    (let ((type (cond ((typep term 'pvs::formula-decl)
+                       (when (pvs:definition term) (pvs::type (pvs:definition term))))
+                      ((typep term '(or pvs::expr pvs::typed-declaration pvs::simple-decl))
+                       (pvs::type term)))))
+      (when (and type (not (pvs::arg-tuple-expr? term)))
+        ;; A binding is also a name-expr. Its place can include the
+        ;; annotation, so restrict the match to the defining identifier.
+        (let* ((name (when (typep term '(or pvs::declaration pvs::simple-decl))
+                       (and (pvs:id term) (string (pvs:id term)))))
+               (place (if name
+                          (vector (aref span 0) (aref span 1) (aref span 0)
+                                  (+ (aref span 1) (length name)))
+                          span)))
+          (when (pim-covers-range-p place range)
+            (obj `(("expression" . ,(or name (pvs:str term)))
+                   ("type" . ,(pvs:str type))
+                   ("place" . ,place)))))))))
+
+(defun pim-source-type (file range)
+  ;; Search only the saved, checked declaration. A read during a proof
+  ;; must never trigger a recheck or enter an interactive debugger.
+  (pvs::with-pvs-file (name) file
+    (let* ((theory (find-if (lambda (th) (pim-covers-range-p (pvs:place th) range))
+                            (pvs::get-theories name)))
+           (decl (and theory
+                      (find-if (lambda (d)
+                                 (and (not (pvs::generated-by d))
+                                      (pim-covers-range-p (pvs:place d) range)))
+                               (pvs:all-decls theory)))))
+      (when decl
+        (let ((pvs::*parsing-or-unparsing* t)
+              (pvs::*mapobject-cache* (make-hash-table :test #'eq))
+              (matches nil))
+          (pvs::mapobject
+           (lambda (node)
+             (when (and (typep node 'pvs::syntax)
+                        (pim-covers-range-p (pvs:place node) range))
+               (push node matches))
+             nil)
+           decl)
+          (loop for node in matches
+                thereis (pim-expression-info node (pvs:place node) range)))))))
+
+(defun pim-view-type (view range)
+  ;; Work from the innermost printed subterm out. Synthetic argument
+  ;; tuples and implicit nodes may share their parent's coordinates.
+  (when (and view (pim-covers-range-p (pvs::vnode-place view) range))
+    (or (loop for child in (pvs::vnode-children view)
+              thereis (pim-view-type child range))
+        (pim-expression-info (pvs::vnode-term view) (pvs::vnode-place view) range))))
+
+(defun pim-sequent-type (proof-id node-id number hidden rendered range)
+  (pim-with-proof-state (pim-script-state proof-id)
+    (labels ((locate (ps)
+               (if (equal (pvs:unique-ps-id ps) node-id) ps
+                   (some #'locate (pvs::all-subgoals ps)))))
+      (let* ((state (or (and (equal (pvs:unique-ps-id pvs::*ps*) node-id) pvs::*ps*)
+                        (locate pvs::*top-proofstate*)
+                        (error "No retained proof node ~s" node-id)))
+             (goal (pvs:current-goal state))
+             (forms (if hidden (pvs:hidden-s-forms goal) (pvs:s-forms goal)))
+             (side (if (minusp number) (pvs:neg-s-forms* forms) (pvs:pos-s-forms* forms)))
+             (formula (nth (1- (abs number)) side))
+             (view (and formula (pvs:view formula))))
+        ;; Undo can reuse a node id. Never look up a span in a different
+        ;; formula from the one the client actually rendered.
+        (unless (and view (equal rendered (first view)))
+          (error "Sequent formula is no longer available"))
+        (pim-view-type (second view) range)))))
+
+(defrequest expression-type (kind reference place &optional node-id formula-number rendered)
+  "Type of the smallest checked expression spanning a half-open range in
+source, a TCC definition, or a visible or hidden proof formula."
+  (unless (and (listp place) (= (length place) 4)
+               (every (lambda (n) (and (integerp n) (not (minusp n)))) place)
+               (plusp (first place))
+               (or (< (first place) (third place))
+                   (and (= (first place) (third place)) (< (second place) (fourth place)))))
+    (error "Expected a nonempty half-open span"))
+  (let ((*read-eval* nil) (*package* (find-package :pvs)))
+    (cond ((member kind '("sequent" "hidden") :test #'equal)
+           (unless (and (stringp node-id) (integerp formula-number)
+                        (not (zerop formula-number)) (stringp rendered))
+             (error "Expected a node id, signed formula number and displayed formula"))
+           (pim-sequent-type reference node-id formula-number (equal kind "hidden")
+                             rendered place))
+          ((or node-id formula-number rendered) (error "Unexpected proof arguments"))
+          ((equal kind "source") (pim-source-type reference place))
+          ((equal kind "tcc")
+           (let ((decl (pvs:get-formula-decl reference)))
+             (unless (pvs::tcc-decl? decl) (error "Unknown obligation ~a" reference))
+             (let ((term (pvs:definition decl)))
+               (pim-view-type (pvs::pp-view term (pvs:str term)) place))))
+          (t (error "Unknown expression source ~s" kind)))))
+
+
 (defrequest show-current-proof (proof-id)
-  "Render the partial proof tree as an editable proof script."
+  "Render the partial or completed script belonging to this proof session."
   (pim-reporting
-    (pim-with-proof proof-id
+    (pim-with-proof-state (pim-script-state proof-id)
       (pvs::call-show-proof))))
 
 (defrequest show-hidden-formulas (proof-id)
